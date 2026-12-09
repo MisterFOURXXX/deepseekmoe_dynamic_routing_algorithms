@@ -8,7 +8,7 @@ cd "$SCRIPT_DIR"
 # ------------------------------------------------------------
 # >>>>>>>>>> EDIT ONLY THESE TWO LINES <<<<<<<<<<<<<<<<<<<<<<<
 # ------------------------------------------------------------
-REPO_ROOT="./deepseekmoe_dynamic_routing_algorithms"   # Please change to your path to this repo, e.g. "/content/deepseekmoe_dynamic_routing_algorithms"
+REPO_ROOT="/content/deepseekmoe_dynamic_routing_algorithms"   # Please change to your path to this repo, e.g. "/content/deepseekmoe_dynamic_routing_algorithms"
 HF_TOKEN="hf_..."       # Revise this to your Hugging Face token, e.g. "hf_XXXX"
 # ------------------------------------------------------------
 

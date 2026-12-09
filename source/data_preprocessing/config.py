@@ -6,21 +6,17 @@ from datasets import load_dataset_builder
 
 from .statistical_sample import PAPER_DOMAIN_SHARES
 
-HF_TOKEN             = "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"
+HF_TOKEN             = "hf_..."
 TOKENIZER_NAME       = "deepseek-ai/deepseek-moe-16b-base"
 
 # Default parameters (can be overridden from the notebook).
-# MINORITY_MARGIN_ERROR is a RELATIVE margin: 0.02 = +-2% of the StackExchange
-# share, which is the definition used in the paper.
-MAX_SEQ_LEN              = 384
+MAX_SEQ_LEN              = 128
 MINORITY_CONFIDENCE      = 0.95
 MINORITY_MARGIN_ERROR    = 0.02
 
-# Cochran's finite-population correction, n = n0 / (1 + (n0 - 1) / N).
-# The parent split is finite (5.49M rows) and rows are drawn WITHOUT replacement,
-# so the finite-population size is the statistically correct one:
-#   infinite: n0 = z^2 (1-p) / (e^2 p) = 182,123
-#   finite  : n  = n0 / (1 + (n0-1)/N)  = 176,274
+# Cochran's finite-population
+# Finite-population size
+# n  = n0 / (1 + (n0-1)/N) 
 # Set this to False to reproduce the published infinite-population figures.
 USE_FINITE_POPULATION_CORRECTION = True
 
@@ -30,23 +26,19 @@ USE_FINITE_POPULATION_CORRECTION = True
 DOMAIN_SHARE_SOURCE      = "measured"
 
 # Fraction of each *finished* SlimPajama split that is kept on disk.
-# The stratified design is always drawn at full size first and this uniform
 # random subsample is applied afterwards, so the four splits stay disjoint and
-# keep their domain mixture in expectation.  1.0 keeps every designed row.
-SAMPLE_RATIO       = 0.005
+SAMPLE_RATIO       = 0.005  
 SAMPLE_SEED        = 44
 
 # Fraction of the (decontaminated) MiniPile test split that is evaluated.
 # 1.0 keeps the full published split; below 1.0 the draw is
 # min(Cochran n, ratio * N) rows, i.e. a smoke test.
-BENCH_SAMPLE_RATIO = 0.03
+BENCH_SAMPLE_RATIO = 0.05
 
 PRETRAIN_SEED      = 42
 FINETUNE_SEED      = 43
 
-# MiniPile test-split size.  ``load_dataset_builder`` exposes it on
-# ``info.splits``; the old ``split=`` argument always raised and left the size
-# at a hard-coded fallback.  An offline / Hub failure must not abort the import.
+# MiniPile test-split size.
 def _minipile_test_rows(default=10_000):
     try:
         split_info = load_dataset_builder("JeanKaddour/minipile").info.splits.get("test")
@@ -106,14 +98,6 @@ DOMAIN_SHARES_FILE  = os.path.join(DATASET_ROOT, "_domain_shares.json")
 
 def _resolve_domain_shares():
     """Stratification weights, measured from the corpus when available.
-
-    ``build_slimpajama`` writes the measured document shares to
-    ``DOMAIN_SHARES_FILE``; importing the package after a run therefore exposes
-    the *measured* weights as ``DOMAIN_SHARES``.  Before the corpus has ever
-    been counted (fresh checkout) the published Table-4 values are used purely
-    as a placeholder.
-
-    Returns ``(shares, origin)``.
     """
     try:
         with open(DOMAIN_SHARES_FILE, "r") as f:

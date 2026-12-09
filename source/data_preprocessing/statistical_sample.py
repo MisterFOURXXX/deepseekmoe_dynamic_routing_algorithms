@@ -1,30 +1,3 @@
-"""Data-driven 1D proportional stratified sampling for SlimPajama.
-
-The stratification weights are **measured from the corpus that is actually
-downloaded** instead of being hard-coded: :func:`domain_shares_from_counts`
-turns the per-domain document counts of the loaded dataset into normalised row
-proportions, and :func:`get_stratified_sizes` uses those proportions both as the
-Cochran minority share and as the allocation weights.
-
-``PAPER_DOMAIN_SHARES`` still carries the published SlimPajama Table-4 shares.
-It is a reference / fallback only, because Table 4 counts *tokens* whereas the
-counts used here are *documents*: a Book document is ~140k tokens and a C4
-document ~1k, so the two sets of proportions are very different.
-
-Mixture note: proportional document allocation gives every document the same
-inclusion probability (``n / N``), so the result is a simple random sample of
-the corpus in distribution and its token / byte mixture is unbiased.  That is
-why ``measured`` document shares are the correct weights even though Table 4
-reports token shares; the two only differ because document lengths differ by
-domain.
-
-Sample size note: ``get_stratified_sizes`` reports both the infinite-population
-Cochran size ``n0`` and the finite-population size ``n0 / (1 + (n0 - 1) / N)``,
-and uses the latter by default.  Rows are drawn without replacement from a
-finite corpus, so the correction is what actually delivers the requested
-relative margin; ``use_finite_correction=False`` reproduces the published
-infinite-population figures.
-"""
 import math
 from collections import Counter
 from fractions import Fraction
@@ -32,12 +5,9 @@ from functools import lru_cache
 
 import scipy.stats as st
 
-# ---------------------------------------------------------------------------
-# Design constants
-# ---------------------------------------------------------------------------
 MINORITY_DOMAIN = "RedPajamaStackExchange"
 
-# SlimPajama Table 4 (token shares).  Reference / fallback only - the pipeline
+# SlimPajama token shares information from data card.  Reference / fallback only - the pipeline
 # measures the document shares of the downloaded corpus at build time.
 PAPER_DOMAIN_SHARES = {
     "RedPajamaCommonCrawl":   0.522,
@@ -49,7 +19,7 @@ PAPER_DOMAIN_SHARES = {
     "RedPajamaStackExchange": 0.033,
 }
 
-# Each split keeps 100% of its calculated target; the validation rows are added
+# Each split keeps all of its calculated target; the validation rows are added
 # on top of it, so a pool of n_target / (1 - 0.10) is drawn and 10% of that pool
 # becomes the validation split.
 VALIDATION_FRACTION = Fraction(1, 10)
@@ -64,49 +34,18 @@ DEFAULT_POPULATION = 5_490_000
 #   n = n0 / (1 + (n0 - 1) / N)
 # is applied by default: the parent split has 5.49M rows and the sample is drawn
 # WITHOUT replacement, so the exact finite-population size is the correct one.
-# Set ``config.USE_FINITE_POPULATION_CORRECTION = False`` (or pass
-# ``use_finite_correction=False``) to reproduce the published infinite-population
-# figures (~182k rows instead of ~176k).
 USE_FINITE_POPULATION_CORRECTION = True
 
 
 @lru_cache(maxsize=None)
 def z_value(confidence=0.95):
-    """Two-decimal normal quantile (1.96 for 95%, 2.58 for 99%), cached."""
+    """Two-decimal normal quantile (1.96 for 95 percent, 2.58 for 99 percent), cached."""
     return round(float(st.norm.ppf(1 - (1 - confidence) / 2)), 2)
 
 
-# ---------------------------------------------------------------------------
-# Dynamic domain shares (measured from the downloaded dataset)
-# ---------------------------------------------------------------------------
+# Dynamic domain shares 
 def domain_shares_from_counts(counts, domains=None, drop_empty=True):
     """Turn per-stratum document counts into normalised stratification weights.
-
-    Parameters
-    ----------
-    counts:
-        Mapping ``domain -> number of documents`` for the corpus that was
-        actually loaded (e.g. ``{d: len(idx) for d, idx in index_map.items()}``
-        or a ``Counter`` over the ``domain`` column).
-    domains:
-        Optional ordered list of domains to keep.  Defaults to every key in
-        ``counts`` (sorted, for a deterministic order).
-    drop_empty:
-        Drop strata with zero documents so they are not given a weight.
-
-    Returns
-    -------
-    dict
-        ``{domain: N_d / N}`` with the weights summing to 1.  These are exactly
-        the proportions proportional stratified sampling should reproduce:
-        stratum ``d`` receives ``n * N_d / N`` rows.
-
-    Notes
-    -----
-    Row counts are used because they are cheap and exact: the loaded dataset
-    already knows how many rows belong to each domain, no extra pass over 5.49M
-    documents is needed.  The consequence is that the resulting mixture is the
-    *document* mixture of the corpus, not the token mixture of Table 4.
     """
     keys = list(domains) if domains is not None else sorted(counts)
     total = sum(int(counts.get(d, 0)) for d in keys)
@@ -128,15 +67,13 @@ def measure_domain_shares(domain_iterable, domains=None):
     return domain_shares_from_counts(counts, domains)
 
 
-# ---------------------------------------------------------------------------
 # Statistical Sample Size Calculation (Cochran's Formula)
-# ---------------------------------------------------------------------------
 def cochran_sample_size(population_size=None, p=0.5, margin_of_error=0.01,
                         confidence=0.95, finite_population_correction=False):
     """Total sample size needed to estimate a proportion ``p``.
 
     ``margin_of_error`` is a RELATIVE margin (a fraction of ``p``), matching the
-    design statement "+-2% relative error on the stack-exchange stratum at 95%
+    design statement "+-2 percent relative error on the stack-exchange stratum at 95 percent
     confidence".  For an absolute half-width ``e`` the relative one is
     ``e / p``, hence
 
@@ -169,8 +106,7 @@ def finite_population_size(n0, population_size):
 
         n = n0 / (1 + (n0 - 1) / N)
 
-    For the SlimPajama corpus (N = 5,488,984) and the 2% relative margin on the
-    StackExchange share this is 176,274 rows instead of 182,123.
+    For the SlimPajama corpus (N = 5,488,984) and the 2 percent relative margin.
     """
     n0 = int(n0)
     N = int(population_size or 0)
@@ -180,12 +116,6 @@ def finite_population_size(n0, population_size):
 
 
 def _finite_correction_default():
-    """Read ``config.USE_FINITE_POPULATION_CORRECTION`` at call time.
-
-    ``config`` imports this module, so the import has to be lazy; resolving the
-    flag when the function is called also means a notebook that flips it after
-    import takes effect on the next build.
-    """
     try:
         from .config import USE_FINITE_POPULATION_CORRECTION as flag
         return bool(flag)
@@ -239,14 +169,8 @@ def benchmark_sample_size(population_size, margin_of_error=0.02, confidence=0.95
 
         n0 = z^2 * (1 - p) / (margin^2 * p) = 1.96^2 / 0.02^2 = 9,604
 
-    Note that at ``p = 0.5`` a 2% *relative* margin is also a +-1 percentage
-    point *absolute* margin, so 9,604 is the textbook "+-1 pp at 95%" size.
-
-    ``cap`` is an optional upper bound (``BENCH_SAMPLE_RATIO * population``) so
-    the ratio keeps working as a quick smoke-test switch.
-
-    Returns ``(n, details)``; ``details["limit"]`` names the binding constraint
-    (``"cochran"``, ``"bench_sample_ratio"`` or ``"population"``).
+    Note that at ``p = 0.5`` a 2 percent relative margin is also a +-1 percentage
+    point absolute margin.
     """
     population_size = int(population_size)
     if population_size <= 0:
@@ -273,18 +197,9 @@ def benchmark_sample_size(population_size, margin_of_error=0.02, confidence=0.95
         "limit":           limit,
     }
 
-
-# ---------------------------------------------------------------------------
 # Integer allocation helpers
-# ---------------------------------------------------------------------------
 def pool_size_for_target(n_target, val_fraction=VALIDATION_FRACTION):
-    """Smallest pool whose ``1 - val_fraction`` share still equals ``n_target``.
-
-    n_pool = ceil(n_target / (1 - val_fraction)), evaluated with exact rational
-    arithmetic: 28,143 / 0.90 is 31,270.000000000004 in binary floating point,
-    which a plain ``math.ceil`` would round up to 31,271 and silently change the
-    validation size to 3,128.
-    """
+    """Rows drawn to achieve a target split size after validation is removed."""
     return math.ceil(Fraction(n_target) / (1 - val_fraction))
 
 
@@ -310,12 +225,7 @@ def largest_remainder(total, weights):
 
 
 def allocate_with_capacity(total, weights, capacities):
-    """Capacity-aware Hamilton allocation.
-
-    Strata are filled proportionally to ``weights`` but never beyond
-    ``capacities[d]``.  When a stratum is exhausted the deficit is
-    redistributed proportionally over the remaining strata, so the total is
-    always exact and no stratum is over-drawn.
+    """Capacity Hamilton allocation.
     """
     alloc = {d: 0 for d in weights}
     active = {d: w for d, w in weights.items()
@@ -344,33 +254,11 @@ def allocate_with_capacity(total, weights, capacities):
     return alloc
 
 
-# ---------------------------------------------------------------------------
 # Public sizing API
-# ---------------------------------------------------------------------------
 def get_stratified_sizes(minority_confidence=0.95, minority_margin_error=0.02,
                          domain_shares=None, population_size=None,
                          share_source="measured", use_finite_correction=None):
     """Compute every split size and per-domain target.
-
-    Parameters
-    ----------
-    domain_shares:
-        Weights measured from the downloaded corpus (see
-        :func:`domain_shares_from_counts`).  When omitted the published Table-4
-        shares are used, which is only meant for standalone sizing queries.
-    population_size:
-        Number of rows in the parent split.  It is the ``N`` of the
-        finite-population correction and is also used for reporting.
-    share_source:
-        Human-readable label for the origin of the weights.
-    use_finite_correction:
-        ``None`` (default) follows ``config.USE_FINITE_POPULATION_CORRECTION``;
-        ``True`` applies ``n = n0 / (1 + (n0 - 1) / N)``; ``False`` keeps the
-        infinite-population ``n0``.
-
-    The pre-training target is the Cochran sample size for the minority
-    (StackExchange) share, evaluated at the requested confidence and RELATIVE
-    margin; the pool, validation and fine-tuning splits follow from it.
     """
     if domain_shares is None:
         shares = dict(PAPER_DOMAIN_SHARES)
@@ -465,6 +353,3 @@ def _population_from_metadata(default=DEFAULT_POPULATION):
     except Exception as exc:
         print(f"Warning: dataset size unavailable ({exc}); using {default:,}.")
     return default
-
-
-

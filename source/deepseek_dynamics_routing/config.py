@@ -4,20 +4,20 @@ import math
 from transformers.utils import logging
 from transformers.configuration_utils import PretrainedConfig
 
-# Adaptive Tuning Parameters (Section 3.4)
-AUDIT_STEPS = 200                # periodic audit interval for soft pruning / auto-tuning
+# Adaptive Tuning Parameters (Section 3.4) 
+AUDIT_STEPS = 200                # periodic audit interval for soft pruning / auto-tuning 200
 PRUNE_THRESHOLD = 0.05           # relative-usage threshold below which an expert is soft-pruned
-MIN_ACTIVE_EXPERTS = 1          # keep at least this many routed experts active
+MIN_ACTIVE_EXPERTS = 1           # keep at least this many routed experts active
 BIAS_UPDATE_INTERVAL = 10        # step interval for loss-free bias update (Eq. 11)
 CLEAR_CACHE_EVERY = 200          # memory-cache clearing interval (Section 3.4)
 
 # Routing Parameters Defaults (Sections 3.1 and 3.2)
 MAX_ROUTED_EXPERTS   = 64        # upper bound on routed expert pool (Section 3.4)
-MIN_ROUTED_EXPERTS   = 1        # lower bound on routed expert pool (Section 3.4)
-MAX_ACTIVE_K         = 6        # maximum activated routed experts per token # 5
-MIN_ACTIVE_K         = 1        # Minimum threshold for zero-activation guard (test-time safeguard, Eq. 5)
-DYNMOE_THRESHOLD_INIT = -5.85    # initial raw threshold G_j before sigmoid (Eq. 2/3)
-BIAS_UPDATE_RATE     = 0.001   # Learning rate for bias updates (Eq. 11) # 0.00001
+MIN_ROUTED_EXPERTS   = 1         # lower bound on routed expert pool (Section 3.4)
+MAX_ACTIVE_K         = 6         # maximum activated routed experts per token # 5
+MIN_ACTIVE_K         = 1         # Minimum threshold for zero-activation guard (test-time safeguard, Eq. 5)
+DYNMOE_THRESHOLD_INIT = 9.85    # initial raw threshold G_j before sigmoid (Eq. 2/3)
+BIAS_UPDATE_RATE     = 0.001     # Learning rate for bias updates (Eq. 11) # 0.00001
 
 logger = logging.get_logger(__name__)
 
@@ -150,8 +150,8 @@ class DeepseekConfig(PretrainedConfig):
         intermediate_size=2816,           
         moe_intermediate_size=352,
         num_hidden_layers=8,
-        num_attention_heads=4,
-        num_key_value_heads=4,
+        num_attention_heads=32,
+        num_key_value_heads=32,
         # DeepSeekMoE Core Routing (Section 3.1 / 3.2)
         n_shared_experts=2,             # K_s: Fixed always-active shared experts
         n_routed_experts=MAX_ROUTED_EXPERTS,             # N_max: Static capacity pool for sub-experts
@@ -160,9 +160,9 @@ class DeepseekConfig(PretrainedConfig):
         num_experts_per_tok=None,       # Deprecated in favor of dynamic Top-Any routing
         moe_layer_freq=1,
         first_k_dense_replace=0,
-        norm_topk_prob=True,
+        norm_topk_prob=False,
         scoring_func="softmax",
-        aux_loss_alpha=0.008,    # 0.008, 0.003
+        aux_loss_alpha=0.001,    # 0.008, 0.003
         seq_aux=True,
         # Asynchronous Tuning & Bias Updates (Section 3.3.2 / 3.4)
         router_bias_update_rate=BIAS_UPDATE_RATE, # Loss-free load balancing step size
@@ -170,9 +170,9 @@ class DeepseekConfig(PretrainedConfig):
         threshold_init=DYNMOE_THRESHOLD_INIT,
         # Architecture & Precision Settings
         hidden_act="silu",
-        max_position_embeddings=4096,
-        initializer_range=0.006,
-        rms_norm_eps=1e-5,              # Kept at 1e-5 for FP16 stability on Turing GPUs
+        max_position_embeddings=2048,
+        initializer_range=0.018,
+        rms_norm_eps=1e-6,              # Kept at 1e-5 for FP16 stability on Turing GPUs
         use_cache=True,
         pad_token_id=0,
         bos_token_id=1,

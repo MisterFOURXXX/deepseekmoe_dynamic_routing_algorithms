@@ -1,19 +1,3 @@
-"""SlimPajama / MiniPile 1D domain-stratified sampling and tokenisation.
-
-Why this version is fast:
-
-* Domain labels come from Arrow (``pc.struct_field`` + ``pc.dictionary_encode``)
-  as integer codes, so the 5.49M Python strings the old code materialised never
-  exist.
-* Documents are hashed into a single int64 column (44 MB) instead of rewriting
-  the ~12 GB text column, and deduplication keeps an index array instead of
-  copying the dataset.
-* The finetune pool is carved out with boolean masks on the already-known codes,
-  so no second factorisation of 5.3M domain strings is needed.
-* KL diagnostics count the tokens of the splits that were actually saved with an
-  Arrow scan (``pc.value_counts``); only the reference corpus is tokenised.
-* Every split is a single ``take`` of the original memory-mapped table.
-"""
 import warnings
 
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -73,14 +57,9 @@ HASH_BATCH = 4096
 _TOKENIZER = None
 
 
-# ------------------------------------------------------------------
 # Tokenizer
-# ------------------------------------------------------------------
 def _ensure_setup():
     """Load the tokenizer once; reuse the local copy when it exists.
-
-    Reusing the saved copy also makes the function safe to call from
-    ``Dataset.map(num_proc=...)`` workers (no concurrent logins / re-saves).
     """
     global _TOKENIZER
     if _TOKENIZER is not None:
@@ -98,15 +77,13 @@ def _ensure_setup():
             TOKENIZER_NAME, trust_remote_code=True, use_fast=True,
         )
         _TOKENIZER.save_pretrained(DEFAULT_TOKENIZER_PATH)
-        print(f"Tokenizer saved to {DEFAULT_TOKENIZER_PATH}")
 
     _TOKENIZER.pad_token = _TOKENIZER.eos_token
     _TOKENIZER.pad_token_id = _TOKENIZER.eos_token_id
     return _TOKENIZER
 
-# ------------------------------------------------------------------
+
 # Bookkeeping
-# ------------------------------------------------------------------
 def _load_meta():
     if not os.path.exists(META_FILE):
         return {}
@@ -126,11 +103,6 @@ def _save_meta(meta):
 
 def _params_match(stored, params, defaults=None):
     """True when every requested parameter is present and equal in ``stored``.
-
-    Only the keys in ``params`` are compared, so a builder can record extra
-    diagnostics (realised row counts, decontamination losses) without breaking
-    the cache check.  ``defaults`` gives the value to assume when an older meta
-    file predates a newly added parameter.
     """
     if not isinstance(stored, dict):
         return False
@@ -155,10 +127,6 @@ def _record_built(key, params):
 
 def _dataset_saved(path):
     """True if ``path`` holds a split written by ``save_to_disk``.
-
-    ``Dataset.load_from_disk`` is the same reader the training code uses, so it
-    is the correct probe; the old ``DatasetInfo.from_directory`` helper is not
-    public API and could delete a perfectly valid split.
     """
     if not os.path.isdir(path):
         return False
@@ -173,6 +141,20 @@ def _dataset_saved(path):
         print(f"  Deleting {path} and re-processing...")
         shutil.rmtree(path, ignore_errors=True)
         return False
+
+
+def _remove_saved_split(path):
+    """Delete an existing saved split so ``save_to_disk`` can recreate it.
+    """
+    if os.path.isdir(path):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _save_split(dataset, path):
+    """Save ``dataset`` to ``path``, replacing any previous copy.
+    """
+    _remove_saved_split(path)
+    dataset.save_to_disk(path)
 
 
 def _clear_builder_cache(dataset_name, config_name=None):
@@ -198,15 +180,9 @@ def _safe_load_dataset(*args, **kwargs):
         return load_dataset(*args, **kwargs)
 
 
-# ------------------------------------------------------------------
 # Measured domain shares (cached between runs)
-# ------------------------------------------------------------------
 def _load_cached_shares():
     """Read the shares measured on a previous run.
-
-    Returns ``(shares, population)`` or ``None``.  The cache is what lets a
-    re-run decide whether the existing splits still match the corpus without
-    loading and hashing 5.49M documents again.
     """
     if not os.path.exists(DOMAIN_SHARES_FILE):
         return None
@@ -229,59 +205,14 @@ def _save_cached_shares(shares, population):
     with open(DOMAIN_SHARES_FILE, "w") as f:
         json.dump({"population": population, "shares": shares}, f, indent=2)
 
-def _print_shares(shares, population, label):
-    print(f"  Domain shares [{label}] over {population:,} rows:")
-    for domain in sorted(shares, key=lambda d: -shares[d]):
-        share = shares[domain]
-        print(f"    {domain:26s} {share:9.6f}  ({100 * share:6.3f}%)")
-
-
-def _print_achieved_margins(stat_sizes):
-    """Half-width actually attained by each split, finite and infinite view."""
-    p = stat_sizes["MINORITY_SHARE"]
-    conf = stat_sizes["MINORITY_CONFIDENCE"]
-    pop = stat_sizes["TOTAL_POPULATION"]
-    print("  Achieved relative half-width of the minority (SE) share:")
-    for label, key in (("pretrain", "PRETRAIN_SIZE"),
-                       ("pretrain_val", "PRETRAIN_VAL_SIZE"),
-                       ("finetune", "FINETUNE_SIZE"),
-                       ("finetune_val", "FINETUNE_VAL_SIZE")):
-        n = stat_sizes[key]
-        finite = relative_half_width(n, p, conf, pop)
-        infinite = relative_half_width(n, p, conf)
-        print(f"    {label:13s} n={n:>9,}  finite={finite:.5f}  infinite={infinite:.5f}")
-
 
 def _print_stat_sizes(stat_sizes):
-    pop = stat_sizes["TOTAL_POPULATION"]
-    hw = stat_sizes["MINORITY_RELATIVE_HALF_WIDTH"]
-    hw_target = stat_sizes["MINORITY_TARGET_HALF_WIDTH"]
-    total_rows = stat_sizes["TOTAL_SAMPLED_ROWS"]
-    used = "finite" if stat_sizes["USE_FINITE_CORRECTION"] else "infinite"
+    """Only the final split sizes; intermediate Cochran math is omitted."""
     print("  " + "-" * 58)
-    print(f"  Domain share source : {stat_sizes['DOMAIN_SHARE_SOURCE']}")
-    print(f"  Minority share (SE) : {stat_sizes['MINORITY_SHARE']:.6f}")
-    print(f"  Minority half-width : {hw:.5f} (target {hw_target:.5f}, relative SE doc share)")
-    print(f"  Cochran n (infinite): {stat_sizes['COCHRAN_INFINITE_N']:,}")
-    print(f"  Cochran n (finite)  : {stat_sizes['COCHRAN_FINITE_N']:,} (FPC {stat_sizes['FINITE_POPULATION_FACTOR']:.6f})")
-    print(f"  Cochran n used      : {stat_sizes['COCHRAN_TOTAL_N']:,} ({used} population)")
-    print(f"  Cochran minority N  : {stat_sizes['COCHRAN_MINORITY_N']:,} (SE quota)")
-    print(f"  Pretrain pool size  : {stat_sizes['PRETRAIN_POOL_SIZE']:,}")
-    print(f"  Pretrain size       : {stat_sizes['PRETRAIN_SIZE']:,}")
-    print(f"  Pretrain val size   : {stat_sizes['PRETRAIN_VAL_SIZE']:,}")
-    print(f"  Finetune pool size  : {stat_sizes['FINETUNE_POOL_SIZE']:,}")
-    print(f"  Finetune size       : {stat_sizes['FINETUNE_SIZE']:,}")
-    print(f"  Finetune val size   : {stat_sizes['FINETUNE_VAL_SIZE']:,}")
-    if pop:
-        pct = 100 * total_rows / pop
-        print(f"  Total sampled rows  : {total_rows:,} ({pct:.2f}% of {pop:,})")
-    else:
-        print(f"  Total sampled rows  : {total_rows:,}")
-    print("  Planned pretrain partition (Hamilton, exact):")
-    for domain, n_rows in sorted(stat_sizes["PRETRAIN_DOMAIN_TARGETS"].items(),
-                                 key=lambda kv: -kv[1]):
-        print(f"    {domain:26s} {n_rows:>9,}")
-    _print_achieved_margins(stat_sizes)
+    print(f"  Pretrain size      : {stat_sizes['PRETRAIN_SIZE']:,}")
+    print(f"  Pretrain val size  : {stat_sizes['PRETRAIN_VAL_SIZE']:,}")
+    print(f"  Finetune size      : {stat_sizes['FINETUNE_SIZE']:,}")
+    print(f"  Finetune val size  : {stat_sizes['FINETUNE_VAL_SIZE']:,}")
     print("  " + "-" * 58)
 
 
@@ -308,9 +239,8 @@ def _slimpajama_params(max_seq_len, stat_sizes, domain_share_source,
         "finetune_val_size":   subsample_size(stat_sizes["FINETUNE_VAL_SIZE"], sample_ratio),
     }
 
-# ------------------------------------------------------------------
+
 # Arrow helpers (keep the heavy columns out of Python)
-# ------------------------------------------------------------------
 def _arrow_column(ds, name):
     try:
         return ds.data.column(name)
@@ -372,9 +302,7 @@ def _subset_index_map(index_map, drop_mask):
     return {d: idx[~drop_mask[idx]] for d, idx in index_map.items()}
 
 
-# ------------------------------------------------------------------
 # Tokenisation (batched + parallel)
-# ------------------------------------------------------------------
 def _tokenize_batch(batch, max_len):
     tokenizer = _ensure_setup()
     return tokenizer(batch["text"], truncation=True, max_length=max_len,
@@ -418,14 +346,9 @@ def _total_tokens(ds):
     return int(pc.sum(lengths).as_py() or 0)
 
 
-# ------------------------------------------------------------------
 # Hashing / deduplication
-# ------------------------------------------------------------------
 def _text_hash64(text):
     """First 8 bytes of the SHA-256 digest as a signed int64.
-
-    Truncating to 64 bits keeps the dedup index at 44 MB instead of several GB;
-    for 5.5M documents the collision probability is ~1e-6.
     """
     digest = hashlib.sha256(text.encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "little", signed=True)
@@ -439,11 +362,7 @@ def _hash_batch(batch):
 
 
 def _hash_dataset(ds, num_proc=NUM_PROC):
-    """One int64 column of SHA-256 digests (44 MB for 5.5M documents).
-
-    ``select_columns`` keeps this a zero-copy view of the cached Arrow table, so
-    only the digest column is written - the old pass rewrote the full text
-    column just to attach the hash.
+    """One int64 column of SHA-256 digests.
     """
     return ds.select_columns(["text"]).map(
         _hash_batch, batched=True, batch_size=HASH_BATCH, num_proc=num_proc,
@@ -472,18 +391,13 @@ def _domain_column(ds, num_proc=NUM_PROC):
 
 def _deduplicate(ds):
     """(kept row positions, kept hashes) after exact-duplicate removal.
-
-    Returns indices instead of a copy of the dataset: every later split is one
-    ``take`` of the original memory-mapped table, so 5.5M documents are never
-    rewritten just to drop ~16 duplicate rows.
     """
     hashes = _to_numpy(ds, "h", np.int64)
     keep = np.sort(np.unique(hashes, return_index=True)[1])
     return keep, hashes[keep]
 
-# ------------------------------------------------------------------
+
 # Domain helpers
-# ------------------------------------------------------------------
 def _extract_minipile_domain(example):
     return {"domain": (example.get("meta") or {}).get("pile_set_name", "Unknown")}
 
@@ -498,15 +412,9 @@ def _capacities(index_map):
     return {domain: len(idx) for domain, idx in index_map.items()}
 
 
-# ------------------------------------------------------------------
 # 1D Proportional Stratified Sampling
-# ------------------------------------------------------------------
 def _draw_exact(index_map, allocation, seed):
-    """Draw exactly ``allocation[d]`` rows from every stratum.
-
-    ``index_map`` holds absolute row positions, so the result is directly
-    usable as a ``Dataset.select`` argument.  Rows are drawn without
-    replacement inside each stratum, so the totals are exact.
+    """Draw exactly ``allocation[d]`` rows from every class.
     """
     rng = np.random.default_rng(seed)
     parts = []
@@ -532,12 +440,6 @@ def _draw_stratified(index_map, capacities, total, weights, seed):
 
 def _subsample_indices(indices, ratio, seed):
     """Uniform random subset of a split that has already been designed.
-
-    ``SAMPLE_RATIO`` is a compute-saving copy step, not part of the design: the
-    stratified split is drawn in full first, then this many rows are kept with
-    equal probability.  A uniform subset of a proportionally allocated split is
-    still a simple random sample of the corpus, so the domain mixture is
-    preserved in expectation and the four splits stay disjoint.
     """
     n = len(indices)
     m = subsample_size(n, ratio)
@@ -546,11 +448,6 @@ def _subsample_indices(indices, ratio, seed):
     rng = np.random.default_rng(seed)
     picked = np.sort(rng.choice(n, size=m, replace=False))
     return indices[picked]
-
-
-def _print_subsample(name, n_design, n_kept, ratio):
-    pct = 0.0 if n_design == 0 else 100.0 * n_kept / n_design
-    print(f"    {name:26s} {n_design:>9,} -> {n_kept:>9,} ({pct:5.2f}% of design, ratio={ratio})")
 
 
 def _proportional_stratified_sample(ds, total_n, seed, domain_shares, targets=None):
@@ -604,53 +501,46 @@ def _print_capacity_caps(label, requested, realised):
         print(f"    {domain:26s} {want:>9,} -> {got:>9,} ({got - want:+,})")
 
 
-# ------------------------------------------------------------------
 # Statistical verification
-# ------------------------------------------------------------------
 def _verify_domain_distribution(counts, expected, label):
     """Pearson chi-square goodness of fit against the attainable allocation.
-
-    ``counts`` is the observed per-domain Counter; ``expected`` must be the
-    allocation that was actually requested (capacity-aware), not a raw share,
-    otherwise strata that cannot be filled always fail the test.  A single
-    stratum has nothing to compare, so it is reported as skipped rather than as
-    a vacuous "Pass".
     """
     observed = Counter(counts)
     keys = sorted(d for d in expected if expected[d] > 0 or observed.get(d, 0) > 0)
 
     if len(keys) < 2:
         only = ", ".join(str(k) for k in keys) if keys else "none"
-        print(f"  [{label}] Chi-Square skipped: single stratum ({only}); the test needs >= 2 strata.")
+        print(f"  [{label}] Chi-Square skipped: single stratum ({only})")
         return
 
     zero_expected = [d for d in keys if expected.get(d, 0) <= 0]
     if zero_expected:
         names = ", ".join(str(d) for d in zero_expected)
-        print(f"  [{label}] Chi-Square skipped: expected count is 0 for {names}.")
+        print(f"  [{label}] Chi-Square skipped: expected count is 0 for {names}")
         return
 
     obs = np.array([observed.get(d, 0) for d in keys], dtype=np.int64)
     exp = np.array([expected[d] for d in keys], dtype=np.int64)
     if obs.sum() != exp.sum():
-        raise ValueError(f"[{label}] observed rows ({obs.sum():,}) != expected ({exp.sum():,})")
+        raise ValueError(
+            f"[{label}] observed rows ({obs.sum():,}) != expected ({exp.sum():,})"
+        )
 
     stat, p_value = chisquare(obs, f_exp=exp)
-    verdict = "Pass" if p_value > CHI_SQUARE_P_THRESHOLD else "WARNING"
-    print(f"  [{label}] Chi-Square: stat={stat:.2f}, p={p_value:.4f} -> {verdict}")
-    if verdict == "WARNING":
-        print(f"  [{label}] WARNING: p <= {CHI_SQUARE_P_THRESHOLD}, split deviates from plan.")
+    if p_value > CHI_SQUARE_P_THRESHOLD:
+        print(f"  [{label}] Chi-Square: Pass (p={p_value:.4f})")
+    else:
+        print(
+            f"  [{label}] Chi-Square: stat={stat:.2f}, p={p_value:.4f} -> WARNING"
+        )
+        print(
+            f"  [{label}] WARNING: p <= {CHI_SQUARE_P_THRESHOLD}, split deviates from plan."
+        )
 
 
-# ------------------------------------------------------------------
 # KL divergence diagnostics
-# ------------------------------------------------------------------
 def _bincount(texts, vocab_size, max_len=None, batch_size=1024):
     """Token counts for an iterable of texts, one ``bincount`` per batch.
-
-    ``max_len`` truncates exactly like the saved splits, so the reference
-    distribution and the split distributions are measured on the same token
-    budget.  Passing ``None`` tokenises without truncation.
     """
     tokenizer = _ensure_setup()
     vocab_size = int(vocab_size)
@@ -712,19 +602,22 @@ def _kl_noise_floor(p_counts, q_counts):
 
 
 def _verify_kl_divergence(target_counts, reference_counts, label):
-    """Compare a saved split's token distribution with the corpus reference."""
+    """Compare a saved split's token distribution with the corpus reference.
+    """
     kl = _kl_from_counts(target_counts, reference_counts)
     floor = _kl_noise_floor(target_counts, reference_counts)
     limit = max(KL_DIVERGENCE_THRESHOLD, 2.0 * floor)
-    verdict = "Pass" if kl <= limit else "WARNING"
-    print(
-        f"  [{label}] KL vs corpus: {kl:.6f} nats "
-        + f"(noise floor {floor:.6f}, threshold {KL_DIVERGENCE_THRESHOLD}) "
-        + f"-> {verdict}"
-    )
-    if verdict == "WARNING":
-        print(f"  [{label}] WARNING: KL exceeds both the threshold and the estimator noise.")
-    return {"kl": kl, "noise_floor": floor, "limit": limit, "verdict": verdict}
+    if kl <= limit:
+        print(f"  [{label}] KL vs corpus: Pass ({kl:.6f} nats)")
+    else:
+        print(
+            f"  [{label}] KL vs corpus: {kl:.6f} nats "
+            + f"(noise floor {floor:.6f}, threshold {KL_DIVERGENCE_THRESHOLD}) -> WARNING"
+        )
+        print(
+            f"  [{label}] WARNING: KL exceeds both the threshold and the estimator noise."
+        )
+    return {"kl": kl, "noise_floor": floor, "limit": limit}
 
 
 def _token_counts_from_dataset(ds, vocab_size, max_docs=None):
@@ -769,9 +662,7 @@ def _reference_token_counts(ds, keep, max_docs, max_len, vocab_size, seed=PRETRA
     return _bincount(subset["text"], vocab_size, max_len=max_len)
 
 
-# ------------------------------------------------------------------
 # Split construction helpers
-# ------------------------------------------------------------------
 def _partition_index_map(index_map, selected):
     """Split ``{domain: positions}`` into (selected, rest) with one mask pass."""
     selected = np.asarray(selected)
@@ -788,14 +679,9 @@ def _splits_ready(names):
 
 
 def _tokenize_and_save(ds, positions, path, max_len, num_proc=NUM_PROC):
-    """One ``select`` + one parallel ``map`` + ``save_to_disk``.
-
-    ``positions`` are absolute rows into the original memory-mapped table, so no
-    intermediate dataset is materialised.
-    """
     subset = ds.select(np.asarray(positions).tolist())
     tokenized = _tokenize_dataset(subset, max_len, num_proc=num_proc)
-    tokenized.save_to_disk(path)
+    _save_split(tokenized, path)
     return tokenized
 
 
@@ -817,40 +703,38 @@ SLIMPAJAMA_SPLITS = ("slimpajama_train", "slimpajama_val",
                      "slimpajama_finetune", "slimpajama_finetune_val")
 
 
-# ------------------------------------------------------------------
 # SlimPajama builder
-# ------------------------------------------------------------------
 def build_slimpajama(max_seq_len=MAX_SEQ_LEN,
                      minority_confidence=MINORITY_CONFIDENCE,
                      minority_margin_error=MINORITY_MARGIN_ERROR,
                      force_rebuild=False,
+                     overwrite=True,
                      use_finite_correction=None,
                      sample_ratio=SAMPLE_RATIO,
                      num_proc=NUM_PROC):
+    
     """Build the four disjoint SlimPajama splits.
-
-    Order of operations: measure -> design -> draw -> subsample -> tokenise.
-    ``SAMPLE_RATIO`` is applied after the exact stratified draw, so the design
-    statistics (and therefore the cache key) stay independent of it while the
-    saved rows shrink uniformly.
     """
+    output_root = os.path.dirname(PATHS["slimpajama_train"])
     print("=" * 72)
     print("SlimPajama: 1D proportional stratified sample")
+    print(f"  Output root: {output_root}")
     print("=" * 72)
 
-    # ---- 1. Reuse check without touching the corpus -------------------
+    # Reuse check without touching the corpus 
     shares, population, source = _initial_share_state()
     preview = get_stratified_sizes(
         minority_confidence, minority_margin_error, shares, population,
         source, use_finite_correction=use_finite_correction,
     )
     preview_params = _slimpajama_params(max_seq_len, preview, source, sample_ratio)
-    ready = False if force_rebuild else _splits_ready(SLIMPAJAMA_SPLITS)
+    rebuild = bool(force_rebuild or overwrite)
+    ready = False if rebuild else _splits_ready(SLIMPAJAMA_SPLITS)
     if ready and _params_match(_load_meta().get("slimpajama"), preview_params):
         print(f"  Existing splits match ({source}); nothing to do.")
         return preview_params
 
-    # ---- 2. Load, hash, deduplicate, label ----------------------------
+    # Load, hash, deduplicate, label 
     print("  Loading DKYoon/SlimPajama-6B ...")
     ds = _safe_load_dataset("DKYoon/SlimPajama-6B", split="train")
     raw_rows = len(ds)
@@ -875,7 +759,6 @@ def build_slimpajama(max_seq_len=MAX_SEQ_LEN,
     else:
         shares = dict(PAPER_DOMAIN_SHARES)
         source = "paper (Table 4)"
-    _print_shares(shares, population, source)
 
     stat_sizes = get_stratified_sizes(
         minority_confidence, minority_margin_error, shares, population,
@@ -884,11 +767,11 @@ def build_slimpajama(max_seq_len=MAX_SEQ_LEN,
     _print_stat_sizes(stat_sizes)
     params = _slimpajama_params(max_seq_len, stat_sizes, source, sample_ratio)
 
-    if ready and _params_match(_load_meta().get("slimpajama"), params):
+    if not rebuild and _params_match(_load_meta().get("slimpajama"), params):
         print("  Existing splits already match the measured corpus; nothing to do.")
         return params
 
-    # ---- 3. Design the exact split sizes (dedup row space) ------------
+    # Design the exact split sizes (dedup row space) 
     index_map = _index_map(codes, labels)
     capacities = _capacities(index_map)
 
@@ -917,8 +800,6 @@ def build_slimpajama(max_seq_len=MAX_SEQ_LEN,
                                 stat_sizes["PRETRAIN_DOMAIN_TARGETS"], "pretrain")
     _verify_domain_distribution(_codes_counts(codes[val_idx], labels),
                                 stat_sizes["PRETRAIN_VAL_DOMAIN_TARGETS"], "pretrain_val")
-    _print_domain_counts(_codes_counts(codes[pretrain_design], labels),
-                         "pretrain", stat_sizes["PRETRAIN_DOMAIN_TARGETS"])
 
     remaining_caps = {d: capacities.get(d, 0) - pool_alloc.get(d, 0) for d in shares}
     ft_targets = {
@@ -947,22 +828,15 @@ def build_slimpajama(max_seq_len=MAX_SEQ_LEN,
     _verify_domain_distribution(_codes_counts(codes[ft_val_idx], labels),
                                 stat_sizes["FINETUNE_VAL_DOMAIN_TARGETS"], "finetune_val")
 
-    # ---- 4. SAMPLE_RATIO: uniform post-design subsample ----------------
-    print("  Post-design SAMPLE_RATIO (uniform, seeds %d-%d):"
-          % (SAMPLE_SEED, SAMPLE_SEED + 3))
+    # SAMPLE_RATIO: uniform post-design subsample 
+    if sample_ratio < 1.0:
+        print(f"  Post-design SAMPLE_RATIO={sample_ratio} (uniform)")
     pretrain_idx = _subsample_indices(pretrain_design, sample_ratio, SAMPLE_SEED)
     pretrain_val_idx = _subsample_indices(val_idx, sample_ratio, SAMPLE_SEED + 1)
     finetune_idx = _subsample_indices(finetune_design, sample_ratio, SAMPLE_SEED + 2)
     finetune_val_idx = _subsample_indices(ft_val_idx, sample_ratio, SAMPLE_SEED + 3)
-    for label, designed, kept in (
-        ("pretrain", pretrain_design, pretrain_idx),
-        ("pretrain_val", val_idx, pretrain_val_idx),
-        ("finetune", finetune_design, finetune_idx),
-        ("finetune_val", ft_val_idx, finetune_val_idx),
-    ):
-        _print_subsample(label, len(designed), len(kept), sample_ratio)
 
-    # ---- 5. Tokenise + save (one select/map per split) ----------------
+    # Tokenise + save (one select/map per split) 
     outputs = (
         ("pretrain", pretrain_idx, PATHS["slimpajama_train"]),
         ("pretrain_val", pretrain_val_idx, PATHS["slimpajama_val"]),
@@ -971,7 +845,7 @@ def build_slimpajama(max_seq_len=MAX_SEQ_LEN,
     )
     token_counts = {}
     for label, idx, path in outputs:
-        print(f"  Tokenising {label}: {len(idx):,} rows -> {path}")
+        print(f"  Tokenising {label}: {len(idx):,} rows -> {os.path.basename(path)}")
         tokenized = _tokenize_and_save(ds, keep[idx], path, max_seq_len,
                                        num_proc=num_proc)
         token_counts[label] = _token_counts_from_dataset(
@@ -979,8 +853,7 @@ def build_slimpajama(max_seq_len=MAX_SEQ_LEN,
         print(f"    {int(token_counts[label].sum()):,} tokens")
         del tokenized
 
-    # ---- 6. KL diagnostics against the deduplicated corpus ------------
-    print("  KL diagnostics (saved split vs corpus reference):")
+    # KL diagnostics against the deduplicated corpus 
     reference_counts = _reference_token_counts(
         ds, keep, KL_REFERENCE_MAX_DOCS, max_seq_len, VOCAB_SIZE)
     for label in ("pretrain", "finetune"):
@@ -988,29 +861,13 @@ def build_slimpajama(max_seq_len=MAX_SEQ_LEN,
     del reference_counts
 
     _record_built("slimpajama", params)
-    print(
-        f"  SlimPajama done: pretrain {len(pretrain_idx):,}, "
-        + f"val {len(pretrain_val_idx):,}, finetune {len(finetune_idx):,}, "
-        + f"ft_val {len(finetune_val_idx):,}"
-    )
     return params
 
 
-# ------------------------------------------------------------------
 # MiniPile builder
-# ------------------------------------------------------------------
 def _minipile_draw_size(population, ratio, margin_of_error=MINORITY_MARGIN_ERROR,
                         confidence=MINORITY_CONFIDENCE):
-    """Rows to keep from the **clean** MiniPile pool.
-
-    ``ratio >= 1`` keeps the whole published split.  Below 1 it is
-    ``min(Cochran n, ratio * N)``: the Cochran size for ``p = 0.5`` (MiniPile
-    has no domain labels) capped by the smoke-test ratio.  The size is computed
-    from the decontaminated population, so the final split is exact.
-
-    Deliberately no finite-population correction here: with ``N ~ 10,000`` the
-    correction would shrink 9,604 rows to roughly 4,900 and throw away half of a
-    benchmark that is cheap to evaluate.
+    """Rows to keep from the clean MiniPile pool.
     """
     population = int(population)
     if population <= 0:
@@ -1033,13 +890,17 @@ def _minipile_draw_size(population, ratio, margin_of_error=MINORITY_MARGIN_ERROR
 
 
 def build_minipile(max_seq_len=MAX_SEQ_LEN, force_rebuild=False,
+                   overwrite=True,
                    bench_sample_ratio=BENCH_SAMPLE_RATIO,
                    minority_margin_error=MINORITY_MARGIN_ERROR,
                    minority_confidence=MINORITY_CONFIDENCE,
                    num_proc=NUM_PROC):
-    """Decontaminate MiniPile first, then size and draw from the clean pool."""
+    """Decontaminate MiniPile first, then size and draw from the clean pool.
+    """
+    output_root = os.path.dirname(PATHS["minipile"])
     print("=" * 72)
     print("MiniPile: zero-shot benchmark")
+    print(f"  Output root: {output_root}")
     print("=" * 72)
 
     path = PATHS["minipile"]
@@ -1062,8 +923,10 @@ def build_minipile(max_seq_len=MAX_SEQ_LEN, force_rebuild=False,
 
     n, info = _minipile_draw_size(clean_idx.size, bench_sample_ratio,
                                   minority_margin_error, minority_confidence)
-    print(f"  Clean population {clean_idx.size:,} -> draw {n:,} rows "
-          + f"(limit={info['limit']}, Cochran {info['cochran_n']:,})")
+    print(
+        f"  Clean population {clean_idx.size:,} -> draw {n:,} rows "
+        + f"(limit={info['limit']})"
+    )
 
     params = {
         "max_seq_len": int(max_seq_len),
@@ -1073,7 +936,8 @@ def build_minipile(max_seq_len=MAX_SEQ_LEN, force_rebuild=False,
         "benchmark_size": int(n),
         "seed": PRETRAIN_SEED,
     }
-    if not force_rebuild and _dataset_saved(path) \
+    rebuild = bool(force_rebuild or overwrite)
+    if (not rebuild) and _dataset_saved(path) \
             and _params_match(_load_meta().get("minipile"), params):
         print("  Existing MiniPile split matches; nothing to do.")
         return params
@@ -1089,29 +953,21 @@ def build_minipile(max_seq_len=MAX_SEQ_LEN, force_rebuild=False,
     _print_domain_counts(domain_counts, "minipile")
     _verify_domain_distribution(domain_counts, domain_counts, "minipile")
 
-    print(f"  Tokenising MiniPile: {len(subset):,} rows -> {path}")
+    print(f"  Tokenising minipile: {len(subset):,} rows -> {os.path.basename(path)}")
     tokenized = _tokenize_dataset(subset, max_seq_len, num_proc=num_proc)
-    tokenized.save_to_disk(path)
+    _save_split(tokenized, path)
     print(f"    {_total_tokens(tokenized):,} tokens")
 
     _record_built("minipile", params)
-    print("  MiniPile done.")
     return params
 
-
-# ------------------------------------------------------------------
 # Benchmark evaluation
-# ------------------------------------------------------------------
 def evaluate_zero_shot_with_bootstrap(dataset_path=PATHS["minipile"],
                                       max_seq_len=MAX_SEQ_LEN,
                                       n_bootstrap=BOOTSTRAP_ITERATIONS,
                                       seed=PRETRAIN_SEED,
                                       tokenizer=None):
     """Bootstrap confidence interval for the mean length of a saved split.
-
-    Works on an already-tokenised split (``attention_mask`` / ``input_ids``) and
-    falls back to tokenising ``text`` in batches.  Returns the point estimate and
-    a 95% percentile interval over ``n_bootstrap`` resamples.
     """
     if not os.path.isdir(dataset_path):
         raise FileNotFoundError(f"no saved dataset at {dataset_path}")
@@ -1157,33 +1013,30 @@ def evaluate_zero_shot_with_bootstrap(dataset_path=PATHS["minipile"],
     )
     return result
 
-
-# ------------------------------------------------------------------
 # Entry point
-# ------------------------------------------------------------------
 def run_preprocessing(max_seq_len=MAX_SEQ_LEN,
                       minority_confidence=MINORITY_CONFIDENCE,
                       minority_margin_error=MINORITY_MARGIN_ERROR,
                       build_slimpajama_data=True,
                       build_minipile_data=False,
                       force_rebuild=False,
+                      overwrite=True,
                       finite_population_correction=None,
                       slimpajama_sample_ratio=SAMPLE_RATIO,
                       bench_sample_ratio=BENCH_SAMPLE_RATIO):
     """Build the requested splits with the paper's sampling design.
-
-    ``finite_population_correction=None`` follows
-    ``config.USE_FINITE_POPULATION_CORRECTION``; pass ``False`` to reproduce the
-    published infinite-population sizes.
     """
+    if finite_population_correction is None:
+        finite_population_correction = bool(USE_FINITE_POPULATION_CORRECTION)
+
     print("=" * 72)
     print("Preprocessing pipeline")
     print(f"  max_seq_len={max_seq_len} | confidence={minority_confidence} | "
           + f"relative margin={minority_margin_error}")
+    print(f"  tokenizer={DEFAULT_TOKENIZER_PATH}")
+    print(f"  output_root={os.path.dirname(PATHS['slimpajama_train'])}")
+    print(f"  overwrite={overwrite}")
     print("=" * 72)
-
-    if finite_population_correction is None:
-        finite_population_correction = bool(USE_FINITE_POPULATION_CORRECTION)
 
     _ensure_setup()
     results = {}
@@ -1194,6 +1047,7 @@ def run_preprocessing(max_seq_len=MAX_SEQ_LEN,
             minority_confidence=minority_confidence,
             minority_margin_error=minority_margin_error,
             force_rebuild=force_rebuild,
+            overwrite=overwrite,
             use_finite_correction=finite_population_correction,
             sample_ratio=slimpajama_sample_ratio,
         )
@@ -1202,6 +1056,7 @@ def run_preprocessing(max_seq_len=MAX_SEQ_LEN,
         results["minipile"] = build_minipile(
             max_seq_len=max_seq_len,
             force_rebuild=force_rebuild,
+            overwrite=overwrite,
             bench_sample_ratio=bench_sample_ratio,
             minority_margin_error=minority_margin_error,
             minority_confidence=minority_confidence,
@@ -1210,4 +1065,3 @@ def run_preprocessing(max_seq_len=MAX_SEQ_LEN,
     print("=" * 72)
     print("Preprocessing complete.")
     return results
-
