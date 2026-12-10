@@ -1897,14 +1897,11 @@ def plot_training_comparison(
 
 
 def print_monitoring_summary(result):
-    """Print first/final/min/max per metric and the DYNMoE - baseline delta."""
+    """Print first/final/min/max per metric."""
     summary = result.get("summary") or []
     if not summary:
         print("No monitoring metrics to summarise.")
         return
-
-    models = list(dict.fromkeys(row["model"] for row in summary))
-    metrics = list(dict.fromkeys(row["metric"] for row in summary))
 
     print("\nFine-tuning monitoring comparison")
     print("=" * 108)
@@ -1914,30 +1911,12 @@ def print_monitoring_summary(result):
     )
     print("-" * 108)
 
-    by_metric = {}
     for row in summary:
-        by_metric.setdefault(row["metric"], {})[row["model"]] = row
         print(
             f"{row['panel']:<28s}{row['model']:<30s}"
             f"{row['first']:>12.4g}{row['final']:>12.4g}"
             f"{row['min']:>12.4g}{row['max']:>12.4g}"
         )
-
-    if len(models) >= 2:
-        print("-" * 108)
-        first, second = models[0], models[1]
-        print(
-            f"{'Delta (final, DYNMoE - baseline)':<56s}"
-            f"{'absolute':>14s}{'relative':>14s}"
-        )
-        for metric in metrics:
-            a = by_metric.get(metric, {}).get(first)
-            b = by_metric.get(metric, {}).get(second)
-            if not a or not b:
-                continue
-            delta = b["final"] - a["final"]
-            pct = (delta / a["final"] * 100.0) if a["final"] else float("nan")
-            print(f"  {a['panel']:<54s}{delta:>+14.4g}{pct:>+13.1f}%")
 
     print("=" * 108)
     if result.get("tokens_per_epoch"):

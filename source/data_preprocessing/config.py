@@ -1,4 +1,3 @@
-"""Tunable constants and paths for the 1D domain-stratified preprocessing."""
 import json
 import os
 
@@ -52,7 +51,6 @@ def _minipile_test_rows(default=10_000):
 
 
 MINIPILE_TOTAL_ROWS    = _minipile_test_rows()
-print(f"MiniPile test size: {MINIPILE_TOTAL_ROWS:,} rows")
 
 BOOTSTRAP_ITERATIONS    = 1_000
 
