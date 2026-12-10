@@ -11,6 +11,7 @@ deepspeed==0.15.0
 evaluate
 gensim
 GPUtil
+ipykernel
 mpi4py
 ninja        #==1.13.0
 nlpaug

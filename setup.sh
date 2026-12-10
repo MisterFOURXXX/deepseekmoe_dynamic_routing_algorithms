@@ -96,12 +96,83 @@ if not ok:
 print("\nAll config updates verified on disk.")
 PY
 
-# Install packages
-sudo apt-get update -qq
-pip uninstall -y transformers torch tokenizers torchvision torchaudio huggingface-hub
-pip install --upgrade pip setuptools wheel
-pip install torch==2.13.0 torchvision==0.28.0
-pip install -r requirements.txt
+
+# Install packages into the interpreter the notebook kernel actually uses.
+if [ -z "${TARGET_PY:-}" ]; then
+  if [ -x /venv/main/bin/python ]; then
+    TARGET_PY=/venv/main/bin/python
+  elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "${VIRTUAL_ENV}/bin/python" ]; then
+    TARGET_PY="${VIRTUAL_ENV}/bin/python"
+  elif [ -n "${CONDA_PREFIX:-}" ] && [ -x "${CONDA_PREFIX}/bin/python" ]; then
+    TARGET_PY="${CONDA_PREFIX}/bin/python"
+  elif command -v python3 >/dev/null 2>&1; then
+    TARGET_PY="$(command -v python3)"
+  else
+    TARGET_PY="$(command -v python || true)"
+  fi
+fi
+
+if [ -z "${TARGET_PY:-}" ] || [ ! -x "$TARGET_PY" ]; then
+  echo "ERROR: no Python interpreter found; set TARGET_PY=/path/to/python." >&2
+  exit 1
+fi
+
+TARGET_PY="$("$TARGET_PY" -c 'import sys; print(sys.executable)')"
+echo "Installing into: $TARGET_PY"
+"$TARGET_PY" -c 'import sys; print("  Python", sys.version.split()[0])'
+
+if command -v apt-get >/dev/null 2>&1; then
+  if [ "$(id -u)" -eq 0 ]; then
+    apt-get update -qq || echo "warning: apt-get update failed; continuing"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo apt-get update -qq || echo "warning: apt-get update failed; continuing"
+  fi
+fi
+
+PIP_EXTRA=""
+STDLIB_DIR="$("$TARGET_PY" -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')"
+if [ -f "$STDLIB_DIR/EXTERNALLY-MANAGED" ]; then
+  PIP_EXTRA="--break-system-packages"
+  echo "note: system Python is externally managed; using --break-system-packages"
+fi
+
+pip_install() {
+  if [ -n "$PIP_EXTRA" ]; then
+    "$TARGET_PY" -m pip install "$PIP_EXTRA" "$@"
+  else
+    "$TARGET_PY" -m pip install "$@"
+  fi
+}
+
+pip_install --upgrade pip setuptools wheel
+
+if [ "${FORCE_TORCH_INSTALL:-0}" = "1" ] \
+   || ! "$TARGET_PY" -c "import torch" >/dev/null 2>&1; then
+  pip_install "torch==2.13.0" "torchvision==0.28.0"
+fi
+
+pip_install -r "$REPO_ROOT_ABS/requirements.txt"
+
+# Verify in the exact interpreter the kernel launches, and fail loudly.
+"$TARGET_PY" - <<'PY'
+import sys
+
+missing = 0
+for name in ("datasets", "transformers", "torch"):
+    try:
+        mod = __import__(name)
+    except Exception as exc:
+        missing += 1
+        print(f"FAIL  {name:12s} {exc}")
+    else:
+        print(f"OK    {name:12s} {getattr(mod, '__version__', '?')}")
+
+if missing:
+    print("ERROR: packages are not importable from the kernel interpreter.",
+          file=sys.stderr)
+    sys.exit(1)
+PY
+
 echo "Environment setup complete!"
 
 exit 0
