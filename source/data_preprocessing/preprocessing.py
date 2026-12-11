@@ -836,6 +836,9 @@ def build_slimpajama(max_seq_len=MAX_SEQ_LEN,
     finetune_idx = _subsample_indices(finetune_design, sample_ratio, SAMPLE_SEED + 2)
     finetune_val_idx = _subsample_indices(ft_val_idx, sample_ratio, SAMPLE_SEED + 3)
 
+    max_len = max(len(x) for x in ds["input_ids"])
+    print("Max sequence length in tokenized dataset:", max_len)
+
     # Tokenise + save (one select/map per split) 
     outputs = (
         ("pretrain", pretrain_idx, PATHS["slimpajama_train"]),

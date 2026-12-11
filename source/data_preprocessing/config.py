@@ -26,13 +26,13 @@ DOMAIN_SHARE_SOURCE      = "measured"
 
 # Fraction of each *finished* SlimPajama split that is kept on disk.
 # random subsample is applied afterwards, so the four splits stay disjoint and
-SAMPLE_RATIO       = 0.005  
+SAMPLE_RATIO       = 1.0  
 SAMPLE_SEED        = 44
 
 # Fraction of the (decontaminated) MiniPile test split that is evaluated.
 # 1.0 keeps the full published split; below 1.0 the draw is
 # min(Cochran n, ratio * N) rows, i.e. a smoke test.
-BENCH_SAMPLE_RATIO = 0.05
+BENCH_SAMPLE_RATIO = 1.0
 
 PRETRAIN_SEED      = 42
 FINETUNE_SEED      = 43
