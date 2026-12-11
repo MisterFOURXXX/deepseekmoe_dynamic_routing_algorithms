@@ -410,7 +410,6 @@ def train_model(
         optim="adamw_torch",
         logging_dir=os.path.join(output_dir, "logs"),
         seed=42,
-        save_only_model=True,
     )
 
     # Callbacks
