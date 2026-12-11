@@ -8,7 +8,7 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 # >>>>>>>>>> EDIT ONLY THESE TWO LINES <<<<<<<<<<<<<<<<<<<<<<<
 # Empty REPO_ROOT means "the folder this script lives in".
 REPO_ROOT="${REPO_ROOT:-$SCRIPT_DIR}"
-HF_TOKEN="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"       # paste your token; the placeholder is rejected
+HF_TOKEN="hf_..."       # paste your token; the placeholder is rejected
 # ------------------------------------------------------------
 
 case "$HF_TOKEN" in
@@ -158,7 +158,7 @@ pip_install -r "$REPO_ROOT_ABS/requirements.txt"
 import sys
 
 missing = 0
-for name in ("datasets", "transformers", "torch"):
+for name in ("transformers", "torch"):
     try:
         mod = __import__(name)
     except Exception as exc:

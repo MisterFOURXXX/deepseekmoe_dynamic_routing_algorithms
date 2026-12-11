@@ -213,9 +213,8 @@ def fine_tune_model(pretrained_path, output_dir, data_file_path=None, val_data_f
     )
 
     # Setup Model 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = model.to(device)
     model.config.use_cache = False
+    model = model.to("cuda:0" if torch.cuda.is_available() else "cpu")
     model.train()
 
     if getattr(model, "generation_config", None) is None:
@@ -282,7 +281,8 @@ def fine_tune_model(pretrained_path, output_dir, data_file_path=None, val_data_f
         bf16_full_eval=False,
         fp16_full_eval=False,
         half_precision_backend="auto",
-        logging_steps=10,
+        logging_strategy="epoch",
+        logging_first_step=False,
         save_strategy="epoch",
         eval_strategy="no",
         load_best_model_at_end=False,

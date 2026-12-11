@@ -74,7 +74,6 @@ def _build_ds_config(per_device_batch, grad_accum):
         "bf16": {"enabled": True},
         "zero_optimization": {
             "stage": 2,
-            "offload_optimizer": {"device": "cpu", "pin_memory": True},
             "overlap_comm": True,
             "contiguous_gradients": True,
             "reduce_bucket_size": 5e8,
@@ -356,6 +355,7 @@ def train_model(
     model = ModelClass(config)
     model.resize_token_embeddings(len(tokenizer))
     model.config.use_cache = False
+    model = model.to("cuda:0" if torch.cuda.is_available() else "cpu")
     model.train()
 
     if getattr(model, "generation_config", None) is None:
@@ -395,9 +395,10 @@ def train_model(
         bf16_full_eval=False,
         fp16_full_eval=False,
         half_precision_backend="auto",
-        logging_steps=1,
-        logging_first_step=True,
-        save_strategy="epoch",
+        logging_strategy="epoch",
+        logging_first_step=False,
+        save_strategy="no",
+        save_only_model=True,
         eval_strategy="no",
         load_best_model_at_end=False,
         report_to="none",
