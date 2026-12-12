@@ -44,6 +44,7 @@ from .config import (
 # Memory utilities
 from ..memory_utils import cleanup_trainer, clear_cached_data
 
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -66,22 +67,33 @@ NO_DECAY_KEYWORDS = ("bias", "norm", "embed_tokens", "lm_head")
 
 
 def _build_ds_config(per_device_batch, grad_accum):
-    """Fallback DeepSpeed configuration if none is passed from the notebook."""
+    """Fallback config. Batch sizes stay "auto" so HF fills them from the
+    real TrainingArguments (world_size from WORLD_SIZE, not device_count)."""
     return {
-        "train_batch_size": per_device_batch * max(world_size, 1) * grad_accum,
-        "train_micro_batch_size_per_gpu": per_device_batch,
-        "gradient_accumulation_steps": grad_accum,
+        # Batch sizes: filled in from TrainingArguments (keep these three "auto")
+        "train_batch_size": "auto",
+        "train_micro_batch_size_per_gpu": "auto",
+        "gradient_accumulation_steps": "auto",
+    
+        # Precision: bf16 compute, bf16 gradient traffic (halves the PCIe bill)
         "bf16": {"enabled": True},
+        "communication_data_type": "bf16",
+        
+        # ZeRO-2: shard optimizer + gradients, leave params replicated
         "zero_optimization": {
             "stage": 2,
             "overlap_comm": True,
             "contiguous_gradients": True,
-            "reduce_bucket_size": 5e8,
-            "allgather_bucket_size": 5e8,
+            "reduce_scatter": True,
+            "reduce_bucket_size": "auto",
+            "allgather_bucket_size": "auto",
         },
-        "gradient_clipping": 1.0,
-        "steps_per_print": 10,
+        
+        "gradient_clipping": "auto",                # inherits max_grad_norm
+        "prescale_gradients": False,
         "wall_clock_breakdown": False,
+        "steps_per_print": 10,
+        "dump_state": False,
         "zero_allow_untested_optimizer": True,
     }
 
@@ -352,14 +364,24 @@ def train_model(
         )
         print(f"Patched {ModelClass.__name__} with GenerationMixin.")
 
+    # runtime precision knobs: before any model / CUDA work 
+    torch.set_float32_matmul_precision("high")   # TF32 for leftover fp32 matmuls
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.manual_seed(42)
+
     model = ModelClass(config)
     model.resize_token_embeddings(len(tokenizer))
     model.config.use_cache = False
-    model = model.to("cuda:0" if torch.cuda.is_available() else "cpu")
-    model.train()
-
-    if getattr(model, "generation_config", None) is None:
-        model.generation_config = GenerationConfig.from_model_config(model.config)
+    local_rank = int(os.environ.get("LOCAL_RANK", -1))
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    assert not (local_rank >= 0 and world_size == 1), "LOCAL_RANK leaked from an old launch"
+    
+    if 0 <= local_rank < torch.cuda.device_count():
+        torch.cuda.set_device(local_rank)
+        model = model.to(f"cuda:{local_rank}")     # no-op move for ZeRO-2
+    else:
+        model = model.to("cuda:0" if torch.cuda.is_available() else "cpu")
 
     total_params     = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -399,13 +421,16 @@ def train_model(
         logging_first_step=False,
         save_strategy="no",
         save_only_model=True,
-        eval_strategy="no",
+        eval_strategy="epoch",
         load_best_model_at_end=False,
         report_to="none",
         deepspeed=ds_config,
         ddp_find_unused_parameters=False if world_size > 1 else None,
         gradient_checkpointing=False,
-        dataloader_num_workers=2,
+        dataloader_num_workers        = 8,      # per rank; 4 ranks x 8 = 32 procs
+        dataloader_pin_memory         = True,
+        dataloader_persistent_workers = True,   # avoid worker respawn at every epoch
+        dataloader_prefetch_factor    = 4,
         remove_unused_columns=True,
         optim="adamw_torch",
         logging_dir=os.path.join(output_dir, "logs"),

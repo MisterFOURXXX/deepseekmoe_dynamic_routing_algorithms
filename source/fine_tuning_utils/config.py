@@ -12,12 +12,12 @@ from ..training_utils.config import (
 )
 
 # Fine-tuning hyperparameters 
-MAX_SEQ_LEN = 384
-PER_DEVICE_BATCH = 8
-GRAD_ACCUM = 8
+MAX_SEQ_LEN = 512
+PER_DEVICE_BATCH = 32
+GRAD_ACCUM = 4
 LEARNING_RATE = 4.2e-5
 NUM_EPOCHS_FT = 5          
-WARMUP_STEPS = 20          # 2% of the 20-epoch step count for ~10M tokens
+WARMUP_STEPS = 10          # 2% of the 5-epoch step count for approx.18M tokens
 WEIGHT_DECAY = 0.1
 EARLY_STOPPING_PATIENCE = 3
 EARLY_STOPPING_THRESHOLD = 0.001

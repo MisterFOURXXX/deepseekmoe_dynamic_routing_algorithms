@@ -33,8 +33,8 @@ def print_finetuning_summary(trainer, resource_monitor, moemetrics_callback, tra
     results_table = {
         'Metric': [
             'Average TPS', 'Final Training Loss',
-            'Average CPU Usage (%)', 'Average GPU Usage (%)',
-            'Average System Memory (GB)', 'Average GPU Memory (GB)',
+            'Average CPU Usage (%)', 'Average GPU Usage (Per Core / %)',
+            'Average System Memory (GB)', 'Average GPU Memory (Per Core / GB)',
             'Average MaxVIO_global', 'Lowest MaxVIO_global', 'Highest MaxVIO_global',
             'Average MaxVIO_batch', 'Lowest MaxVIO_batch', 'Highest MaxVIO_batch',
             'Average Active Parameters',

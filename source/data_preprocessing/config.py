@@ -5,13 +5,13 @@ from datasets import load_dataset_builder
 
 from .statistical_sample import PAPER_DOMAIN_SHARES
 
-HF_TOKEN             = "hf_..."
+HF_TOKEN             = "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"
 TOKENIZER_NAME       = "deepseek-ai/deepseek-moe-16b-base"
 
 # Default parameters (can be overridden from the notebook).
-MAX_SEQ_LEN              = 128
+MAX_SEQ_LEN              = 512
 MINORITY_CONFIDENCE      = 0.95
-MINORITY_MARGIN_ERROR    = 0.02
+MINORITY_MARGIN_ERROR    = 0.03
 
 # Cochran's finite-population
 # Finite-population size
@@ -64,8 +64,8 @@ VOCAB_SIZE              = 102400
 KL_TARGET_MAX_DOCS      = 50_000
 KL_REFERENCE_MAX_DOCS   = 100_000
 
-DATASET_ROOT = "/content/deepseekmoe_dynamic_routing_algorithms/dataset"
-REPO_ROOT    = "/content/deepseekmoe_dynamic_routing_algorithms"
+DATASET_ROOT = "/workspace/deepseekmoe_dynamic_routing_algorithms/dataset"
+REPO_ROOT    = "/workspace/deepseekmoe_dynamic_routing_algorithms"
 
 DEFAULT_TOKENIZER_PATH  = os.path.join(DATASET_ROOT, "tokenizer")
 DEFAULT_TRAIN_PATH      = os.path.join(DATASET_ROOT, "slimpajama_train")
