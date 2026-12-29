@@ -430,7 +430,7 @@ def train_model(
         dataloader_num_workers        = 8,      # per rank; 4 ranks x 8 = 32 procs
         dataloader_pin_memory         = True,
         dataloader_persistent_workers = True,   # avoid worker respawn at every epoch
-        dataloader_prefetch_factor    = 4,
+        dataloader_prefetch_factor    = 2,
         remove_unused_columns=True,
         optim="adamw_torch",
         logging_dir=os.path.join(output_dir, "logs"),

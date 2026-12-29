@@ -24,7 +24,7 @@ EVAL_PARAMS = {
     "enable_generation_benchmark": False,
     "gen_benchmark_samples":       64,
     "gen_prefix_len":              128,
-    "gen_max_new_tokens":          128,
+    "gen_max_new_tokens":          512,
     "gen_min_new_tokens":          1,
     "gen_warmup_batches":          1,
     "repetition_penalty":          1.0,

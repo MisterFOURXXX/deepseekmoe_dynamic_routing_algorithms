@@ -1,5 +1,7 @@
 import math
+import os
 import subprocess
+import threading
 import time
 import warnings
 
@@ -16,34 +18,159 @@ warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", message=".*seen_tokens.*")
 
 
-def take_resource_snapshot(resources):
-    """Append CPU / GPU / memory usage for one evaluation batch."""
-    cpu_pct = psutil.cpu_percent(interval=None)
-    sys_mem = psutil.virtual_memory().used / (1024 ** 3)
+def _resolve_device_index(device):
+    if not torch.cuda.is_available():
+        return None
     try:
-        smi = subprocess.run(
-            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, check=True,
-        )
-        lines = [line.strip() for line in smi.stdout.splitlines() if line.strip()]
-        if lines:
-            gpu_util = np.mean([float(line.split(",")[0]) for line in lines])
-            gpu_mem = np.mean([float(line.split(",")[1]) for line in lines]) / 1024
-            resources.append({"cpu": cpu_pct, "gpu": gpu_util,
-                              "gmem": gpu_mem, "smem": sys_mem})
-            return
+        dev = device if isinstance(device, torch.device) else torch.device(device)
     except Exception:
-        pass
-    resources.append({"cpu": cpu_pct, "gpu": 0.0, "gmem": 0.0, "smem": sys_mem})
+        return None
+    if dev.type != "cuda":
+        return None
+    return int(dev.index) if dev.index is not None else int(torch.cuda.current_device())
+
+
+class _GpuDeviceSampler:
+    """Sample utilisation and used memory for the active CUDA device only."""
+
+    def __init__(self, device="cuda"):
+        self.device = device
+        self.device_index = _resolve_device_index(device)
+        self._nvml = None
+        self._handle = None
+        self._mode = "none"
+        self._lock = threading.RLock()
+        self._init_backend()
+
+    def _init_backend(self):
+        if self.device_index is None:
+            self._mode = "none"
+            return
+        try:
+            import pynvml as nvml
+            nvml.nvmlInit()
+            handle = None
+            try:
+                uuid = torch.cuda.get_device_properties(self.device_index).uuid
+                text = str(uuid or "").strip()
+                if text.lower().startswith("uuid:"):
+                    text = text.split(":", 1)[1].strip()
+                candidates = []
+                if text:
+                    candidates.append(text)
+                    candidates.append(text[4:] if text.startswith("GPU-") else "GPU-" + text)
+                for candidate in dict.fromkeys(candidates):
+                    try:
+                        handle = nvml.nvmlDeviceGetHandleByUUID(candidate)
+                        break
+                    except Exception:
+                        handle = None
+            except Exception:
+                handle = None
+            if handle is None:
+                handle = nvml.nvmlDeviceGetHandleByIndex(self.device_index)
+            self._nvml = nvml
+            self._handle = handle
+            self._mode = "nvml"
+        except Exception:
+            self._mode = "torch"
+
+    def _sample_torch_fallback(self):
+        if self.device_index is None:
+            return 0.0, 0.0
+        mem_gb = 0.0
+        util = 0.0
+        try:
+            free_bytes, total_bytes = torch.cuda.mem_get_info(self.device_index)
+            mem_gb = max(0.0, (float(total_bytes) - float(free_bytes))) / (1024.0 ** 3)
+        except Exception:
+            pass
+        try:
+            util_fn = getattr(torch.cuda, "utilization", None)
+            if util_fn is not None:
+                util = float(util_fn(self.device_index))
+        except Exception:
+            pass
+        return util, mem_gb
+
+    def sample(self):
+        if self.device_index is None:
+            return 0.0, 0.0
+        with self._lock:
+            if self._mode == "nvml":
+                try:
+                    util = float(self._nvml.nvmlDeviceGetUtilizationRates(self._handle).gpu)
+                    mem = float(self._nvml.nvmlDeviceGetMemoryInfo(self._handle).used) / (1024.0 ** 3)
+                    return util, mem
+                except Exception:
+                    self._mode = "torch"
+            if self._mode == "torch":
+                return self._sample_torch_fallback()
+            return 0.0, 0.0
+
+
+def _process_tree_memory_gb():
+    """PSS of the current Python process tree (fallback USS/RSS)."""
+    try:
+        root = psutil.Process(os.getpid())
+    except Exception:
+        return 0.0
+
+    def _read(proc):
+        try:
+            info = proc.memory_full_info()
+            if hasattr(info, "pss"):
+                return int(info.pss)
+            if hasattr(info, "uss"):
+                return int(info.uss)
+            return int(info.rss)
+        except Exception:
+            try:
+                return int(proc.memory_info().rss)
+            except Exception:
+                return 0
+
+    total_bytes = _read(root)
+    try:
+        children = root.children(recursive=True)
+    except Exception:
+        children = []
+    for child in children:
+        total_bytes += _read(child)
+    return total_bytes / (1024.0 ** 3)
+
+
+_DEFAULT_GPU_SAMPLERS = {}
+
+
+def _get_gpu_sampler(device="cuda", gpu_sampler=None):
+    if gpu_sampler is not None:
+        return gpu_sampler
+    key = str(device)
+    if key not in _DEFAULT_GPU_SAMPLERS:
+        _DEFAULT_GPU_SAMPLERS[key] = _GpuDeviceSampler(device)
+    return _DEFAULT_GPU_SAMPLERS[key]
+
+
+def take_resource_snapshot(resources, device="cuda", gpu_sampler=None):
+    """Append process-tree CPU / active-device GPU / PSS memory for one batch."""
+    cpu_pct = psutil.cpu_percent(interval=None)
+    sys_mem = _process_tree_memory_gb()
+    sampler = _get_gpu_sampler(device=device, gpu_sampler=gpu_sampler)
+    gpu_util, gpu_mem = sampler.sample()
+    resources.append({
+        "cpu": float(cpu_pct),
+        "gpu": float(gpu_util),
+        "gmem": float(gpu_mem),
+        "smem": float(sys_mem),
+    })
 
 
 def _process_rss_gb():
-    return psutil.Process().memory_info().rss / (1024 ** 3)
+    return _process_tree_memory_gb()
 
 
 def _count_target_utf8_bytes(tokenizer, shift_labels):
-    """UTF-8 bytes covered by the predicted tokens, for bits-per-byte."""
     if tokenizer is None:
         return 0
 
@@ -60,7 +187,6 @@ def _count_target_utf8_bytes(tokenizer, shift_labels):
 
 
 def _estimate_activated_params(config, total_params, avg_activated, num_moe_layers):
-    """Total parameters minus routed experts that are not selected on average."""
     n_routed = (
         getattr(config, "n_routed_experts", None)
         or getattr(config, "num_experts", None)
@@ -85,7 +211,6 @@ def _estimate_activated_params(config, total_params, avg_activated, num_moe_laye
 
 
 def _paper_flops(config, activated_params, seq_len):
-    """The paper's ``6N + attention + LM-head`` FLOPs convention."""
     n_layers = (
         getattr(config, "num_hidden_layers", None)
         or getattr(config, "n_layer", 0)
@@ -115,7 +240,6 @@ def _run_generation_benchmark(
     do_sample=False,
     warmup_batches=1,
 ):
-    """Optional decode-speed / peak-memory micro-benchmark (not a paper metric)."""
     zero = {
         "gen_samples": 0, "gen_prefix_len": int(prefix_len),
         "gen_new_tokens": int(max_new_tokens), "gen_generated_tokens": 0,
@@ -193,6 +317,9 @@ def _run_generation_benchmark(
     model.eval()
     use_cuda = torch.cuda.is_available() and str(device).startswith("cuda")
     cuda_device = torch.device(device) if use_cuda else None
+    gpu_sampler = _get_gpu_sampler(device=device)
+
+    psutil.cpu_percent(interval=None)
 
     warmup_n = max(0, min(int(warmup_batches), len(loader)))
     if warmup_n:
@@ -205,7 +332,11 @@ def _run_generation_benchmark(
         if use_cuda:
             torch.cuda.synchronize(cuda_device)
 
-    peak_sys_mem_gb = _process_rss_gb()
+    peak_sys_mem_gb = _process_tree_memory_gb()
+    peak_gpu_mem_gb = 0.0
+    _, gpu_mem = gpu_sampler.sample()
+    peak_gpu_mem_gb = max(peak_gpu_mem_gb, float(gpu_mem))
+
     if use_cuda:
         torch.cuda.synchronize(cuda_device)
         torch.cuda.reset_peak_memory_stats(cuda_device)
@@ -221,17 +352,20 @@ def _run_generation_benchmark(
         total_new_tokens += (
             (generated.shape[1] - prompt_len) * generated.shape[0]
         )
-        peak_sys_mem_gb = max(peak_sys_mem_gb, _process_rss_gb())
+        peak_sys_mem_gb = max(peak_sys_mem_gb, _process_tree_memory_gb())
+        _, gpu_mem = gpu_sampler.sample()
+        peak_gpu_mem_gb = max(peak_gpu_mem_gb, float(gpu_mem))
         del generated
 
     if use_cuda:
         torch.cuda.synchronize(cuda_device)
     gen_time = time.perf_counter() - gen_start
 
-    peak_gpu_mem_gb = (
-        torch.cuda.max_memory_allocated(cuda_device) / (1024 ** 3)
-        if use_cuda else 0.0
-    )
+    if use_cuda:
+        torch_peak = torch.cuda.max_memory_allocated(cuda_device) / (1024 ** 3)
+        peak_gpu_mem_gb = max(peak_gpu_mem_gb, float(torch_peak))
+    peak_sys_mem_gb = max(peak_sys_mem_gb, _process_tree_memory_gb())
+
     decode_tps = total_new_tokens / gen_time if gen_time > 0 else 0.0
     latency_ms_per_token = (
         gen_time * 1000.0 / total_new_tokens if total_new_tokens > 0 else 0.0
@@ -262,7 +396,6 @@ def _run_generation_benchmark(
 
 
 def evaluate_model(model, tokenizer, dataset, device, **kwargs):
-    """Evaluate one model on the tokenised MiniPile test split."""
     max_seq_len = max(2, int(kwargs.get("max_seq_len", 384)))
     eval_batch_size = int(kwargs.get("eval_batch_size", 8))
     report_bpb = bool(kwargs.get("report_bpb", True))
@@ -292,6 +425,8 @@ def evaluate_model(model, tokenizer, dataset, device, **kwargs):
 
     model.eval()
     unwrapped = model.module if hasattr(model, "module") else model
+    gpu_sampler = _get_gpu_sampler(device=device)
+    psutil.cpu_percent(interval=None)
 
     is_pure_dynmoe = (
         hasattr(unwrapped.config, "model_type")
@@ -377,7 +512,6 @@ def evaluate_model(model, tokenizer, dataset, device, **kwargs):
     )
     num_batches = len(loader)
 
-    # FLOPs on one batch, outside the evaluation timer.
     flop_batch = next(iter(loader), None)
     measured_flops = 0
     if flop_batch is not None:
@@ -426,7 +560,7 @@ def evaluate_model(model, tokenizer, dataset, device, **kwargs):
                     hook_obj.batch_vios.append(
                         np.max(np.abs(hook_obj.batch_counts - expected)) / total
                     )
-            take_resource_snapshot(resources)
+            take_resource_snapshot(resources, device=device, gpu_sampler=gpu_sampler)
 
     forward_time = time.time() - eval_start
 
@@ -538,7 +672,7 @@ def evaluate_model(model, tokenizer, dataset, device, **kwargs):
 
     for seq_len, flops in paper_flops.items():
         tag = f"{seq_len // 1024}K" if seq_len % 1024 == 0 else str(seq_len)
-        results[f"Paper FLOPs per {tag} Tokens (T)"] = f"{flops / 1e12:.2f}"
+        results[f"FLOPs per {tag} Tokens (T)"] = f"{flops / 1e12:.2f}"
 
     if gen_metrics is not None:
         results.update({
@@ -553,4 +687,5 @@ def evaluate_model(model, tokenizer, dataset, device, **kwargs):
     print("=" * 70)
     print(pd.DataFrame(list(results.items()), columns=["Metric", "Value"]).to_string(index=False))
     print("=" * 70)
+
     return results
