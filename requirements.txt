@@ -27,6 +27,7 @@ pyspellchecker
 rouge-score
 sentence-transformers==2.7.0
 sentencepiece
+scipy
 setuptools   #==81.0.0
 tensorboardX==2.6.5
 tqdm

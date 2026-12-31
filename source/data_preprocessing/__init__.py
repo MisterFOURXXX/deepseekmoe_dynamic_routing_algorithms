@@ -17,8 +17,8 @@ PATHS = DATASET_PATHS
 # `source.data_preprocessing` is the package; the builder module inside it is
 # `preprocessing.py`, which is what the notebook command imports.
 from .preprocessing import (
-    build_minipile, build_slimpajama, evaluate_zero_shot_with_bootstrap,
-    manual_tokenize, run_preprocessing,
+    build_minipile, build_slimpajama, ensure_distinct_pad_token,
+    evaluate_zero_shot_with_bootstrap, manual_tokenize, run_preprocessing,
 )
 from .statistical_sample import (
     MINORITY_DOMAIN, benchmark_sample_size, domain_shares_from_counts,
@@ -40,7 +40,7 @@ __all__ = [
     "DEFAULT_TOKENIZER_PATH", "DEFAULT_TRAIN_PATH", "DEFAULT_FINE_PATH",
     "DEFAULT_VAL_PATH", "DEFAULT_FINE_VAL_PATH", "DEFAULT_MINIPILE_PATH",
     "DATASET_PATHS", "PATHS", "run_preprocessing", "build_slimpajama", "build_minipile",
-    "manual_tokenize", "evaluate_zero_shot_with_bootstrap",
+    "manual_tokenize", "evaluate_zero_shot_with_bootstrap", "ensure_distinct_pad_token",
     "MINORITY_DOMAIN",
     "domain_shares_from_counts", "measure_domain_shares", "get_stratified_sizes",
     "benchmark_sample_size", "relative_half_width", "subsample_size",

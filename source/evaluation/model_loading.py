@@ -1,69 +1,100 @@
-import json
-import os
+"""Metadata-aware model loading for evaluation.
+
+The checkpoint metadata (``compaction_metadata.json`` / ``config.json``) is
+read *before* any model object is constructed, so every MoE layer is created
+with its exact surviving ``E_l``.  A compacted checkpoint is never instantiated
+as a nominal 64-expert model and patched afterwards.
+
+The original ``deepseek_baseline`` package is loaded through the external
+compatibility wrapper (:mod:`baseline_compat`) so chunked training loss and
+gradient-checkpointing support work without editing the baseline files.
+"""
+from __future__ import annotations
 
 import torch
 from transformers import AutoTokenizer
-from transformers.cache_utils import DynamicCache
 from transformers.generation.utils import GenerationMixin
 
-from ..deepseek_baseline.model import DeepseekForCausalLM as BaselineModel
-from ..deepseek_dynamics_routing.model import DeepseekForCausalLM as RoutingModel
-
-# Compatibility shims for the DynamicCache API used by the custom models.
-if not hasattr(DynamicCache, "seen_tokens"):
-    DynamicCache.seen_tokens = property(lambda self: self.get_seq_length())
-
-if not hasattr(DynamicCache, "get_max_length"):
-    DynamicCache.get_max_length = lambda self: None
-
-if not hasattr(DynamicCache, "get_usable_length"):
-    def _get_usable_length(self, new_seq_length, layer_idx=0):
-        max_length = self.get_max_length()
-        previous = self.get_seq_length(layer_idx)
-        if max_length is not None and previous + new_seq_length > max_length:
-            return max_length - new_seq_length
-        return previous
-    DynamicCache.get_usable_length = _get_usable_length
-
-
-_ROUTING_MARKERS = (
-    "max_active_k",
-    "min_active_k",
-    "threshold_init",
-    "router_bias_update_rate",
-    "router_sync_interval",
+from .. import cache_compat  # noqa: F401  (installs DynamicCache shims)
+from ..baseline_compat import DeepseekForCausalLM as BaselineModel
+from ..checkpoint_metadata import (
+    attach_metadata_to_config,
+    config_experts_for_layer,
+    config_moe_layer_indices,
+    read_metadata,
 )
+from ..data_preprocessing.preprocessing import ensure_distinct_pad_token
+from ..deepseek_baseline.config import DeepseekConfig as BaselineConfig
+from ..deepseek_dynamics_routing.config import DeepseekConfig as RoutingConfig
+from ..deepseek_dynamics_routing.model import DeepseekForCausalLM as RoutingModel
+from ..precision_utils import detect_precision
 
 
-def _resolve_classes(model_path):
-    """Pick the model class from the checkpoint's config.json."""
-    with open(os.path.join(model_path, "config.json"), "r") as handle:
-        config = json.load(handle)
-    return RoutingModel if any(key in config for key in _ROUTING_MARKERS) else BaselineModel
+def resolve_model_classes(metadata):
+    """Pick model/config classes from pre-read metadata, never from weights."""
+    fmt = str(metadata.get("model_format", "") or "").lower()
+    routing = str(metadata.get("routing_type", "") or "").lower()
+    if fmt == "deepseek_baseline" or routing == "topk":
+        return BaselineModel, BaselineConfig
+    if not fmt and not routing:
+        # Older baseline checkpoints predate model_format/routing_type in
+        # config.json and compaction_metadata.json; baseline configs never
+        # have max_active_k or experts_per_layer.
+        if "max_active_k" not in metadata and "experts_per_layer" not in metadata:
+            return BaselineModel, BaselineConfig
+    return RoutingModel, RoutingConfig
 
 
-def load_model_and_tokenizer(model_path):
-    """Load a fine-tuned baseline or routing checkpoint for evaluation."""
-    model_class = _resolve_classes(model_path)
+def load_model_and_tokenizer(model_path, device=None, training=False):
+    """Load a baseline or (compacted) DYNMoE checkpoint for evaluation."""
+    metadata = read_metadata(model_path)
+    model_class, config_class = resolve_model_classes(metadata)
+
+    config = config_class.from_pretrained(model_path)
+    attach_metadata_to_config(config, model_path)
+    for idx in config_moe_layer_indices(config):
+        if int(config_experts_for_layer(config, idx)) <= 0:
+            raise ValueError(
+                f"Invalid E_l for MoE layer {idx}: "
+                f"{config_experts_for_layer(config, idx)}"
+            )
 
     if not issubclass(model_class, GenerationMixin):
         model_class = type(
-            model_class.__name__,
-            (model_class, GenerationMixin),
+            model_class.__name__, (model_class, GenerationMixin),
             {"__module__": model_class.__module__},
         )
         print(f"Patched {model_class.__name__} with GenerationMixin.")
 
-    model = model_class.from_pretrained(model_path, torch_dtype=torch.bfloat16)
-    model.config.use_cache = True
+    # Evaluation dtype follows the same A100 BF16 / T4 FP16 rule as training.
+    precision = detect_precision(device)
+    torch_dtype = precision["torch_dtype"] if precision["name"] != "fp32" else torch.float32
+    model = model_class.from_pretrained(
+        model_path,
+        config=config,
+        torch_dtype=torch_dtype,
+        ignore_mismatched_sizes=False,
+    )
+    model.config.use_cache = False if training else True
+    model.train() if training else model.eval()
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    ensure_distinct_pad_token(tokenizer)
+    emb = model.get_input_embeddings()
+    if emb is not None and len(tokenizer) > emb.weight.shape[0]:
+        model.resize_token_embeddings(len(tokenizer))
+    model.config.pad_token_id = tokenizer.pad_token_id
 
+    from .routing_metrics import experts_per_layer
+
+    per_layer = experts_per_layer(model)
     total_params = sum(parameter.numel() for parameter in model.parameters())
     print(
         f"Loaded {model_class.__name__} from {model_path} "
-        f"({total_params:,} parameters, dtype={next(model.parameters()).dtype})"
+        f"({total_params:,} parameters, E_l={per_layer}, "
+        f"dtype={next(model.parameters()).dtype}, format={metadata.get('model_format')})"
     )
     return model, tokenizer
+
+
+__all__ = ["load_model_and_tokenizer", "resolve_model_classes"]

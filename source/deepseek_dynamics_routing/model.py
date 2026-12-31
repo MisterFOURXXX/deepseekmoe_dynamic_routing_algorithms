@@ -1,148 +1,95 @@
-import sys
-import os
+"""DeepSeekMoE with DYNMoE Top-Any routing and hard-pruning support.
+
+Key differences from the original implementation:
+* The gate returns a strict ``GateOutput`` contract (indices, weights, hard_mask,
+  valid_token_mask, probs).  It never infers active experts from probs > eps.
+* Thresholds are calibrated in sigmoid-probability space; both the threshold
+  mask and the max_active_k cap use straight-through gradients in training.
+* Routing is dropless.  There is no per-expert capacity token dropping.
+* ``L_load`` is ``E_l * sum_i f_i * P_i`` over *all* surviving experts, with
+  detached counts and differentiable mean probabilities.
+* Bias/audit/EMA counters are separate, non-persistent buffers.
+* Experts and router tensors can be compacted at a clean stage boundary.
+"""
+from __future__ import annotations
+
 import math
 import warnings
-from typing import List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
-# No need to install flash-attn separately!
-# PyTorch 2.10 includes:
-# - torch.nn.functional.scaled_dot_product_attention
-# - Flash Attention kernels (when available)
-# - Memory-efficient attention
-from torch.backends.cuda import flash_sdp_enabled, mem_efficient_sdp_enabled
-
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
-from transformers.modeling_attn_mask_utils import (
-    AttentionMaskConverter,
-    _prepare_4d_attention_mask,
-    _prepare_4d_causal_attention_mask,
-    _prepare_4d_causal_attention_mask_for_sdpa,
+from transformers.modeling_outputs import (
+    BaseModelOutputWithPast,
+    CausalLMOutputWithPast,
+    SequenceClassifierOutputWithPast,
 )
-from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast, SequenceClassifierOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
-from transformers.pytorch_utils import ALL_LAYERNORM_LAYERS, is_torch_greater_or_equal_than_1_13
-from transformers.utils import (
-    add_start_docstrings,
-    add_start_docstrings_to_model_forward,
-    is_flash_attn_2_available,
-    is_flash_attn_greater_or_equal_2_10,
-    logging,
-    replace_return_docstrings,
-)
-from transformers.utils.import_utils import is_torch_fx_available
+from transformers.pytorch_utils import ALL_LAYERNORM_LAYERS
+from transformers.utils import logging
 
-if is_flash_attn_2_available():
-    from flash_attn import flash_attn_func, flash_attn_varlen_func
-    from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input
+from .moe_contract import GateOutput, compute_load_loss, grouped_expert_forward
+from ..precision_utils import all_reduce_sum_tensor, broadcast_tensor, distributed_info
+from .config import DeepseekConfig, MAX_ACTIVE_K, MAX_ROUTED_EXPERTS
+from .adaptive_tuning import AdaptiveExpertTuningCallback  # re-exported for compatibility
 
-if is_torch_fx_available():
-    if not is_torch_greater_or_equal_than_1_13:
-        import torch.fx
-        _prepare_4d_causal_attention_mask = torch.fx.wrap(_prepare_4d_causal_attention_mask)
-
-# Relative imports
-from .config import DeepseekConfig
-from .adaptive_tuning import AdaptiveExpertTuningCallback
-from .config import (
-    MAX_ROUTED_EXPERTS,      
-    MIN_ROUTED_EXPERTS,
-    MAX_ACTIVE_K,
-    MAX_ACTIVE_K,
-    DYNMOE_THRESHOLD_INIT, 
-    BIAS_UPDATE_RATE, 
-)
-from .config import AUDIT_STEPS as ADAPTIVE_AUDIT_STEPS  
-
-"""
-coding=utf-8
-Copyright 2023 DeepSeek-AI and The HuggingFace Inc. team. All rights reserved.
-
-This code is based on EleutherAI's GPT-NeoX library and the GPT-NeoX
-and OPT implementations in this library. It has been modified from its
-original forms to accommodate minor architectural differences compared
-to GPT-NeoX and OPT used by the Meta AI team that trained the model.
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-     http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-PyTorch DeepSeek model.
-
-Reference repository: https://huggingface.co/deepseek-ai/deepseek-moe-16b-base/tree/main
-"""
 logger = logging.get_logger(__name__)
-
 _CONFIG_FOR_DOC = "DeepseekConfig"
 
 
-def _get_unpad_data(attention_mask):
-    """
-    Extracts unpadded sequence data from an attention mask for FlashAttention.
+# ---------------------------------------------------------------------------
+# Small cache / RoPE helpers
+# ---------------------------------------------------------------------------
+def _cache_seq_length(cache: Any, layer_idx: int = 0) -> int:
+    if cache is None:
+        return 0
+    if isinstance(cache, (tuple, list)):
+        try:
+            layer = cache[layer_idx]
+            return int(layer[0].shape[-2])
+        except Exception:
+            return 0
+    getter = getattr(cache, "get_seq_length", None)
+    if getter is not None:
+        try:
+            return int(getter(layer_idx))
+        except TypeError:
+            try:
+                return int(getter())
+            except Exception:
+                pass
+        except Exception:
+            pass
+    usable = getattr(cache, "get_usable_length", None)
+    if usable is not None:
+        try:
+            return int(usable(0, layer_idx))
+        except Exception:
+            pass
+    seen = getattr(cache, "seen_tokens", None)
+    if seen is not None:
+        try:
+            return int(seen)
+        except Exception:
+            pass
+    return 0
 
-    Returns:
-        indices: flattened indices of non-padding tokens
-        cu_seqlens: cumulative sequence lengths
-        max_seqlen_in_batch: maximum sequence length in the batch
-    """
+
+def _get_unpad_data(attention_mask):
     seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
     indices = torch.nonzero(attention_mask.flatten(), as_tuple=False).flatten()
     max_seqlen_in_batch = seqlens_in_batch.max().item()
     cu_seqlens = F.pad(torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0))
-    return (
-        indices,
-        cu_seqlens,
-        max_seqlen_in_batch,
-    )
-
-
-def _expand_mask(mask: torch.Tensor, dtype: torch.dtype, tgt_len: Optional[int] = None):
-    """
-    Deprecated helper for expanding 2D attention masks to 4D.
-    Use `transformers.modeling_attn_mask_utils._prepare_4d_attention_mask` instead.
-    """
-    warnings.warn(
-        "Calling `transformers.models.Deepseek.modeling_Deepseek._prepare_4d_attention_mask` is deprecated and will be removed in v4.37. Use `transformers.modeling_attn_mask_utils._prepare_4d_attention_mask"
-    )
-    return _prepare_4d_attention_mask(mask=mask, dtype=dtype, tgt_len=tgt_len)
-
-
-def _make_causal_mask(
-    input_ids_shape: torch.Size, dtype: torch.dtype, device: torch.device, past_key_values_length: int = 0
-):
-    """
-    Deprecated helper for creating a causal attention mask.
-    Use `AttentionMaskConverter._make_causal_mask` instead.
-    """
-    warnings.warn(
-        "Calling `transformers.models.Deepseek.modeling_Deepseek._make_causal_mask` is deprecated and will be removed in v4.37. Use `transformers.models.Deepseek.modeling_Deepseek.AttentionMaskConverter._make_causal_mask"
-    )
-    return AttentionMaskConverter._make_causal_mask(
-        input_ids_shape=input_ids_shape, dtype=dtype, device=device, past_key_values_length=past_key_values_length
-    )
+    return indices, cu_seqlens, max_seqlen_in_batch
 
 
 class DeepseekRMSNorm(nn.Module):
-    """
-    Root Mean Square Layer Normalization (RMSNorm) used by DeepSeekMoE.
-    Equivalent to T5LayerNorm.
-    """
     def __init__(self, hidden_size, eps=1e-6):
-        """
-        DeepseekRMSNorm is equivalent to T5LayerNorm
-        """
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
@@ -159,126 +106,80 @@ ALL_LAYERNORM_LAYERS.append(DeepseekRMSNorm)
 
 
 class DeepseekRotaryEmbedding(nn.Module):
-    """
-    Rotary Position Embedding (RoPE) for DeepSeek attention.
-    """
     def __init__(self, dim, max_position_embeddings=2048, base=10000, device=None):
         super().__init__()
-
         self.dim = dim
         self.max_position_embeddings = max_position_embeddings
         self.base = base
         inv_freq = 1.0 / (self.base ** (torch.arange(0, self.dim, 2).float().to(device) / self.dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-
-        # Build here to make `torch.jit.trace` work.
         self._set_cos_sin_cache(
-            seq_len=max_position_embeddings, device=self.inv_freq.device, dtype=torch.get_default_dtype()
+            seq_len=max_position_embeddings,
+            device=self.inv_freq.device,
+            dtype=torch.get_default_dtype(),
         )
-        self.max_seq_len_cached = None
-
+        self.max_seq_len_cached = max_position_embeddings
 
     def _set_cos_sin_cache(self, seq_len, device, dtype):
-        """Precomputes and caches cosine/sine values for RoPE."""
-        self.max_seq_len_cached = seq_len
+        self.max_seq_len_cached = int(seq_len)
         t = torch.arange(self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype)
-
         freqs = torch.outer(t, self.inv_freq.to(t.device))
-        # Different from paper, but it uses a different permutation in order to obtain the same calculation
         emb = torch.cat((freqs, freqs), dim=-1)
         self.register_buffer("cos_cached", emb.cos().to(dtype), persistent=False)
         self.register_buffer("sin_cached", emb.sin().to(dtype), persistent=False)
 
     def forward(self, x, seq_len=None):
-        """
-        Returns cached cosine and sine RoPE values for the requested sequence length.
-        """
-        # x: [bs, num_attention_heads, seq_len, head_size]
-        if self.max_seq_len_cached is None or seq_len > self.max_seq_len_cached:
+        seq_len = int(seq_len or x.shape[-2])
+        if seq_len > self.max_seq_len_cached:
             self._set_cos_sin_cache(seq_len=seq_len, device=x.device, dtype=x.dtype)
-
         return (
             self.cos_cached[:seq_len].to(dtype=x.dtype),
             self.sin_cached[:seq_len].to(dtype=x.dtype),
         )
 
 
-# Copied from transformers.models.llama.modeling_llama.LlamaLinearScalingRotaryEmbedding with Llama->Deepseek
 class DeepseekLinearScalingRotaryEmbedding(DeepseekRotaryEmbedding):
-    """DeepseekRotaryEmbedding extended with linear scaling. Credits to the Reddit user /u/kaiokendev"""
-
     def __init__(self, dim, max_position_embeddings=2048, base=10000, device=None, scaling_factor=1.0):
         self.scaling_factor = scaling_factor
         super().__init__(dim, max_position_embeddings, base, device)
 
     def _set_cos_sin_cache(self, seq_len, device, dtype):
-        self.max_seq_len_cached = seq_len
+        self.max_seq_len_cached = int(seq_len)
         t = torch.arange(self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype)
         t = t / self.scaling_factor
-
         freqs = torch.outer(t, self.inv_freq)
-        # Different from paper, but it uses a different permutation in order to obtain the same calculation
         emb = torch.cat((freqs, freqs), dim=-1)
         self.register_buffer("cos_cached", emb.cos().to(dtype), persistent=False)
         self.register_buffer("sin_cached", emb.sin().to(dtype), persistent=False)
 
 
-# Copied from transformers.models.llama.modeling_llama.LlamaDynamicNTKScalingRotaryEmbedding with Llama->Deepseek
 class DeepseekDynamicNTKScalingRotaryEmbedding(DeepseekRotaryEmbedding):
-    """DeepseekRotaryEmbedding extended with Dynamic NTK scaling. Credits to the Reddit users /u/bloc97 and /u/emozilla"""
-
     def __init__(self, dim, max_position_embeddings=2048, base=10000, device=None, scaling_factor=1.0):
         self.scaling_factor = scaling_factor
         super().__init__(dim, max_position_embeddings, base, device)
 
     def _set_cos_sin_cache(self, seq_len, device, dtype):
-        self.max_seq_len_cached = seq_len
-
+        self.max_seq_len_cached = int(seq_len)
         if seq_len > self.max_position_embeddings:
             base = self.base * (
                 (self.scaling_factor * seq_len / self.max_position_embeddings) - (self.scaling_factor - 1)
             ) ** (self.dim / (self.dim - 2))
             inv_freq = 1.0 / (base ** (torch.arange(0, self.dim, 2).float().to(device) / self.dim))
             self.register_buffer("inv_freq", inv_freq, persistent=False)
-
         t = torch.arange(self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype)
-
         freqs = torch.outer(t, self.inv_freq)
-        # Different from paper, but it uses a different permutation in order to obtain the same calculation
         emb = torch.cat((freqs, freqs), dim=-1)
         self.register_buffer("cos_cached", emb.cos().to(dtype), persistent=False)
         self.register_buffer("sin_cached", emb.sin().to(dtype), persistent=False)
 
 
-# Copied from transformers.models.llama.modeling_llama.rotate_half
 def rotate_half(x):
-    """Rotates half the hidden dims of the input."""
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]
     return torch.cat((-x2, x1), dim=-1)
 
 
-# Copied from transformers.models.llama.modeling_llama.apply_rotary_pos_emb
 def apply_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim=1):
-    """Applies Rotary Position Embedding to the query and key tensors.
-    Args:
-        q (`torch.Tensor`): The query tensor.
-        k (`torch.Tensor`): The key tensor.
-        cos (`torch.Tensor`): The cosine part of the rotary embedding.
-        sin (`torch.Tensor`): The sine part of the rotary embedding.
-        position_ids (`torch.Tensor`):
-            The position indices of the tokens corresponding to the query and key tensors. For example, this can be
-            used to pass offsetted position ids when working with a KV-cache.
-        unsqueeze_dim (`int`, *optional*, defaults to 1):
-            The 'unsqueeze_dim' argument specifies the dimension along which to unsqueeze cos[position_ids] and
-            sin[position_ids] so that they can be properly broadcasted to the dimensions of q and k. For example, note
-            that cos[position_ids] and sin[position_ids] have the shape [batch_size, seq_len, head_dim]. Then, if q and
-            k have the shape [batch_size, heads, seq_len, head_dim], then setting unsqueeze_dim=1 makes
-            cos[position_ids] and sin[position_ids] broadcastable to the shapes of q and k. Similarly, if q and k have
-            the shape [batch_size, seq_len, heads, head_dim], then set unsqueeze_dim=2.
-    Returns:
-        `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
-    """
     cos = cos[position_ids].unsqueeze(unsqueeze_dim)
     sin = sin[position_ids].unsqueeze(unsqueeze_dim)
     q_embed = (q * cos) + (rotate_half(q) * sin)
@@ -286,198 +187,27 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim=1):
     return q_embed, k_embed
 
 
+# ---------------------------------------------------------------------------
+# Feed-forward modules
+# ---------------------------------------------------------------------------
 class DeepseekMLP(nn.Module):
-    """
-    Standard SwiGLU MLP used for dense layers in DeepSeekMoE.
-    """
-    def __init__(self, config, hidden_size = None, intermediate_size = None):
+    def __init__(self, config, hidden_size=None, intermediate_size=None):
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size if hidden_size is None else hidden_size
         self.intermediate_size = config.intermediate_size if intermediate_size is None else intermediate_size
-
         self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
         self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, x):
-        if self.config.pretraining_tp > 1:
-            slice = self.intermediate_size // self.config.pretraining_tp
-            gate_proj_slices = self.gate_proj.weight.split(slice, dim=0)
-            up_proj_slices = self.up_proj.weight.split(slice, dim=0)
-            down_proj_slices = self.down_proj.weight.split(slice, dim=1)
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
-            gate_proj = torch.cat(
-                [F.linear(x, gate_proj_slices[i]) for i in range(self.config.pretraining_tp)], dim=-1
-            )
-            up_proj = torch.cat([F.linear(x, up_proj_slices[i]) for i in range(self.config.pretraining_tp)], dim=-1)
 
-            intermediate_states = (self.act_fn(gate_proj) * up_proj).split(slice, dim=2)
-            down_proj = [
-                F.linear(intermediate_states[i], down_proj_slices[i]) for i in range(self.config.pretraining_tp)
-            ]
-            down_proj = sum(down_proj)
-        else:
-            down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
-
-        return down_proj
-
-# DYNMoE Top-Any gating mechanism with adaptive expert tuning (soft pruning)
-class FusedMoEGate(nn.Module):
-    """
-    Implements the DYNMoE Top-Any gating mechanism (Eq. 2–5) integrated into
-    DeepSeekMoE, with dynamic expert activation and adaptive tuning support
-    (soft pruning, Section 3.4).
-
-    Key features:
-        - Sigmoid affinity / gating decision (Eq. 2–3)
-        - Trainable per-expert thresholds G_j (Eq. 3)
-        - Dynamic number of activated experts per token k_r (Eq. 4)
-        - Test-time safeguard: max-k cap and zero-activation top-1 fallback (Eq. 5)
-        - Straight-through estimator for binary gates
-        - L2 load-balancing + diversity auxiliary loss (Eq. 8–10)
-        - Loss-free balancing bias update (Eq. 11)
-        - Soft pruning via AdaptiveExpertTuningCallback (Section 3.4)
-    """
-    def __init__(self, config):
-        super().__init__()
-        self.d_model = config.hidden_size
-        self.num_experts = config.n_routed_experts
-        self.n_routed_experts = config.n_routed_experts
-        self.max_k = getattr(config, "max_active_k", 2)
-        self.min_k = getattr(config, "min_active_k", 1)
-        # ---- Tune these for better balance ----
-        self.bias_update_rate = getattr(config, "router_bias_update_rate", 0.02)   # faster correction
-        self.aux_loss_alpha = getattr(config, "aux_loss_alpha", 0.1)              # stronger balancing
-        self.threshold_init = getattr(config, "threshold_init", -1.5)             # even lower threshold
-
-        # Gating weight matrix W_g (Eq. 1 / Eq. 2)
-        self.gate_proj = nn.Linear(self.d_model, self.num_experts, bias=False)
-
-        # Trainable per-expert raw thresholds G_j (Eq. 3)
-        self.thresholds = nn.Parameter(torch.full((self.num_experts,), self.threshold_init))
-
-        # Loss-free balancing biases b_i (Eq. 11) and adaptive-tuning state
-        self.register_buffer("expert_bias", torch.zeros(self.num_experts))
-        self.register_buffer("is_active", torch.ones(self.num_experts, dtype=torch.bool))
-        self.register_buffer("routing_counts", torch.zeros(self.num_experts, dtype=torch.float32))
-        self.register_buffer("usage_ema", torch.ones(self.num_experts) / self.num_experts)
-
-        self._pending_aux_loss = None
-        self._step_counter = 0
-
-    def forward(self, x):
-        """
-        Forward pass of the Top-Any gate.
-
-        Computes:
-            - Raw logits / affinity (Eq. 1–2)
-            - Sigmoid probabilities and thresholds (Eq. 2)
-            - Binary gating decisions a_{i,t} (Eq. 3)
-            - Dynamic activated expert count k_r (Eq. 4)
-            - Test-time safeguard: max-k cap and zero-activation top-1 fallback (Eq. 5)
-            - Straight-through estimator for training
-            - Routing records and auxiliary loss (Eq. 8–10)
-
-        Returns:
-            weights: softmax-normalised routing weights over active experts,
-                     shaped [batch, seq_len, num_experts].
-        """
-        bsz, seq_len, _ = x.shape
-        x_flat = x.reshape(-1, self.d_model)
-        T = x_flat.shape[0]
-
-        # Affinity computation (Eq. 1–2)
-        logits = self.gate_proj(x_flat) + self.expert_bias
-        logits = logits.masked_fill(~self.is_active, -1e9)
-
-        # Gating decision (Eq. 3): p_t = sigmoid(logits), tau = sigmoid(G)
-        probs = torch.sigmoid(logits)
-        thresh = torch.sigmoid(self.thresholds)
-        hard_active = (probs > thresh).to(logits.dtype)
-
-        # Straight-through estimator: continuous signal p - tau during backward
-        soft_signal = probs - thresh
-        ste_active = hard_active + (soft_signal - soft_signal.detach())
-        ste_active = ste_active.clamp(0.0, 1.0)
-
-        # Enforce max_k (test-time safeguard, Eq. 5)
-        counts = hard_active.sum(dim=-1, keepdim=True)
-        over = counts > self.max_k
-        if over.any():
-            _, topk_idx = torch.topk(logits, k=self.max_k, dim=-1)
-            capped = torch.zeros_like(hard_active).scatter_(1, topk_idx, 1.0)
-            hard_active = torch.where(over, capped, hard_active)
-            ste_active = torch.where(over, capped, ste_active)
-
-        # Zero-activation fallback (test-time safeguard, Eq. 5)
-        none_active = hard_active.sum(dim=-1, keepdim=True) == 0
-        if none_active.any():
-            top1_idx = logits.argmax(dim=-1, keepdim=True)
-            fallback = torch.zeros_like(hard_active).scatter_(1, top1_idx, 1.0)
-            hard_active = torch.where(none_active, fallback, hard_active)
-            ste_active = torch.where(none_active, fallback, ste_active)
-
-        if self.training:
-            self._step_counter += 1
-            with torch.no_grad():
-                # Accumulate routing records for adaptive tuning / soft pruning (Section 3.4)
-                batch_usage = hard_active.mean(dim=0)
-                self.usage_ema.mul_(0.9).add_(batch_usage, alpha=0.1)
-                self.routing_counts.add_(hard_active.sum(dim=0))
-
-            # Stronger load balancing loss (Eq. 8–10) 
-            tokens_per_expert = hard_active.sum(dim=0)          # [E]
-            target = T / self.num_experts
-            # L2 load balancing loss (Eq. 8)
-            load_loss = torch.mean((tokens_per_expert - target) ** 2) / (target ** 2 + 1e-12)
-
-            # Orthogonality / diversity loss (Eq. 9)
-            W = self.gate_proj.weight
-            gram = torch.matmul(W, W.t())
-            eye = torch.eye(self.num_experts, device=W.device, dtype=W.dtype)
-            diversity_loss = torch.norm(gram - eye, p="fro") ** 2 / (self.num_experts ** 2 + 1e-12)
-
-            # Total auxiliary loss (Eq. 10)
-            self._pending_aux_loss = self.aux_loss_alpha * (load_loss + 0.05 * diversity_loss)            ############## raise diversity weight
-
-        # Softmax only over active experts (Eq. 5–6)
-        masked_logits = logits.masked_fill(hard_active == 0, -1e9)
-        weights = F.softmax(masked_logits, dim=-1)
-        weights = torch.nan_to_num(weights, nan=0.0) * ste_active
-
-        return weights.view(bsz, seq_len, self.num_experts)
-
-    # pop_aux_loss and update_loss_free_bias remain the same
-    def pop_aux_loss(self) -> Optional[torch.Tensor]:
-        """
-        Returns and clears the pending auxiliary loss computed in the last
-        forward pass (Eq. 8–10).
-        """
-        loss = self._pending_aux_loss
-        self._pending_aux_loss = None
-        return loss
-
-    @torch.no_grad()
-    def update_loss_free_bias(self):
-        """
-        Loss-free balancing bias update (Eq. 11):
-            b_i <- b_i - eta * sign(c_i - c_bar)
-
-        Uses accumulated routing counts c_i and the mean count c_bar.
-        This adjusts expert biases without affecting gradients.
-        """
-        total = self.routing_counts.sum()
-        if total > 0:
-            mean_count = total / self.num_experts
-            diff = self.routing_counts - mean_count
-            self.expert_bias.sub_(self.bias_update_rate * torch.sign(diff))
-            self.routing_counts.zero_()
-
-# Memory-efficient SwiGLU FFN used in DeepSeekMoE and OptimizedDeepSeekMoE
 class DeepseekMoEFFN(nn.Module):
-    """Memory-efficient SwiGLU FFN."""
+    """SwiGLU expert used for both shared and routed experts."""
+
     def __init__(self, config, intermediate_size=None):
         super().__init__()
         inter_dim = intermediate_size or config.moe_intermediate_size
@@ -489,98 +219,444 @@ class DeepseekMoEFFN(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
-# DYNMoE Top-Any routing integrated into DeepSeekMoE
-class OptimizedDeepSeekMoE(nn.Module):
-    """
-    Memory-optimized MoE layer with DYNMoE Top-Any routing integrated into
-    DeepSeekMoE (Section 3.2, Eq. 5–7).
 
-    The shared experts are fused into a single SwiGLU GEMM. Routed experts are
-    independent SwiGLU modules. The router is a `FusedMoEGate`, which produces
-    dynamic per-token expert activation and auxiliary loss.
-    """
-    def __init__(self, config):
+# ---------------------------------------------------------------------------
+# Gate contract and routers (GateOutput / load loss live in moe_contract)
+# ---------------------------------------------------------------------------
+def _indices_from_mask(mask: torch.Tensor, k: int) -> torch.Tensor:
+    """Return [T, k] sorted active expert ids, -1 for unused slots."""
+    t, e = mask.shape
+    k = max(1, int(k))
+    ar = torch.arange(e, device=mask.device).unsqueeze(0).expand(t, e)
+    fill = torch.full((t, e), e, dtype=torch.long, device=mask.device)
+    masked = torch.where(mask.bool(), ar, fill)
+    sorted_idx, _ = torch.sort(masked, dim=-1)
+    out = sorted_idx[:, :k]
+    return torch.where(out < e, out, torch.full_like(out, -1))
+
+
+class FusedMoEGate(nn.Module):
+    """DYNMoE Top-Any gate with calibrated per-expert thresholds."""
+
+    def __init__(self, config, layer_idx: int = 0, num_experts: Optional[int] = None):
         super().__init__()
         self.config = config
-        self.num_experts = config.n_routed_experts
-        self.num_shared = config.n_shared_experts
-        self.max_k = getattr(config, "max_active_k", 2)
-        self.d_model = config.hidden_size
+        self.layer_idx = int(layer_idx)
+        self.d_model = int(config.hidden_size)
+        self.num_experts = int(num_experts if num_experts is not None else config.get_experts_for_layer(layer_idx))
+        self.n_routed_experts = self.num_experts
+        self.max_k = max(1, min(int(getattr(config, "max_active_k", MAX_ACTIVE_K)), self.num_experts))
+        self.min_k = max(1, int(getattr(config, "min_active_k", 1)))
+        self.bias_update_rate = float(getattr(config, "router_bias_update_rate", 0.001))
+        self.aux_loss_alpha = float(getattr(config, "aux_loss_alpha", 0.01))
+        self.seq_aux = bool(getattr(config, "seq_aux", True))
+        self.threshold_init = float(getattr(config, "threshold_init", 0.0))
+        self.threshold_space = str(getattr(config, "threshold_space", "sigmoid_probability"))
 
-        # Shared Experts Path - fused into single GEMM (unchanged DeepSeekMoE design)
-        shared_inter = config.moe_intermediate_size * self.num_shared
-        self.shared_experts = DeepseekMoEFFN(config, intermediate_size=shared_inter)
+        self.gate_proj = nn.Linear(self.d_model, self.num_experts, bias=False)
+        self.thresholds = nn.Parameter(torch.full((self.num_experts,), self.threshold_init))
 
-        # Dynamic Router: DYNMoE Top-Any gate
-        self.gate = FusedMoEGate(config)
+        # expert_bias is carried with the model; all statistics are transient.
+        self.register_buffer("expert_bias", torch.zeros(self.num_experts))
+        self.register_buffer("is_active", torch.ones(self.num_experts, dtype=torch.bool), persistent=False)
+        self.register_buffer("bias_counts", torch.zeros(self.num_experts), persistent=False)
+        self.register_buffer("audit_counts", torch.zeros(self.num_experts), persistent=False)
+        self.register_buffer("usage_ema", torch.full((self.num_experts,), 1.0 / self.num_experts), persistent=False)
+        self.register_buffer("audit_low_streak", torch.zeros(self.num_experts, dtype=torch.long), persistent=False)
 
-        # Routed Experts (fine-grained routed sub-experts)
-        self.experts = nn.ModuleList(
-            [DeepseekMoEFFN(config) for _ in range(self.num_experts)]
+        self.last_gate_output: Optional[GateOutput] = None
+        self._pending_aux_loss: Optional[torch.Tensor] = None
+
+    # -- calibration helpers ------------------------------------------------
+    @property
+    def threshold_probabilities(self) -> torch.Tensor:
+        """Thresholds in sigmoid-probability space (the comparison domain)."""
+        return torch.sigmoid(self.thresholds)
+
+    def logits_and_probs(self, x_flat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Must stay differentiable: L_load uses P_i and the STE path uses
+        # ``probs``/``soft`` for router gradients (calibration wraps its own
+        # calls in torch.no_grad()).
+        logits = self.gate_proj(x_flat) + self.expert_bias
+        if logits.dtype in (torch.float16, torch.bfloat16):
+            probs = torch.sigmoid(logits.float()).to(logits.dtype)
+        else:
+            probs = torch.sigmoid(logits)
+        return logits, probs
+
+    # -- load loss ----------------------------------------------------------
+    def _load_loss_from_probs(
+        self,
+        probs: torch.Tensor,
+        hard: torch.Tensor,
+        valid: torch.Tensor,
+    ) -> torch.Tensor:
+        return compute_load_loss(probs, hard, valid, self.seq_aux)
+
+    # -- forward ------------------------------------------------------------
+    def forward(
+        self,
+        x: torch.Tensor,
+        valid_token_mask: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+    ) -> GateOutput:
+        if x.dim() == 2:
+            bsz, seq_len, d_model = 1, x.shape[0], x.shape[1]
+            x_3d = x.unsqueeze(0)
+        else:
+            bsz, seq_len, d_model = x.shape
+            x_3d = x
+
+        if valid_token_mask is None and attention_mask is not None:
+            valid_token_mask = attention_mask
+        if valid_token_mask is None:
+            valid = torch.ones((bsz, seq_len), dtype=torch.bool, device=x.device)
+        else:
+            valid = valid_token_mask.to(device=x.device).bool().reshape(bsz, seq_len)
+        valid_flat = valid.reshape(-1)
+
+        x_flat = x_3d.reshape(-1, d_model)
+        logits, probs = self.logits_and_probs(x_flat)
+        thresh = torch.sigmoid(self.thresholds.to(probs.dtype))[None, :]
+
+        soft = probs - thresh                       # [T, E]
+        hard_raw = (soft > 0.0) & valid_flat[:, None]
+
+        e_l = self.num_experts
+        # max_active_k cap.  This is a per-token cap only; routing remains
+        # dropless (there is no per-expert capacity / token dropping).
+        masked_probs = probs.masked_fill(~valid_flat[:, None], -1.0)
+        raw_counts = hard_raw.sum(dim=-1)
+        over = raw_counts > self.max_k
+        top_idx = torch.topk(masked_probs, k=self.max_k, dim=-1).indices
+        cap_mask = torch.zeros_like(hard_raw)
+        cap_mask.scatter_(1, top_idx, True)
+        cap_mask = cap_mask & valid_flat[:, None]
+        hard = torch.where(over[:, None], cap_mask, hard_raw)
+
+        # Zero-activation fallback.  Forward selection is deterministic Top-1
+        # for both modes; in training the STE below routes gradients through
+        # the selected probability, so training never leaves a token without a
+        # differentiable expert path.
+        top1 = masked_probs.argmax(dim=-1)
+        fb_mask = torch.zeros_like(hard_raw)
+        fb_mask.scatter_(1, top1[:, None], True)
+        fb_mask = fb_mask & valid_flat[:, None]
+        none_active = (hard.sum(dim=-1) == 0) & valid_flat
+        hard = torch.where(none_active[:, None], fb_mask, hard)
+
+        hard_f = hard.to(probs.dtype)
+
+        if self.training:
+            # STE through BOTH the threshold mask and the max_active_k cap:
+            #   threshold rows: all experts above threshold carry soft signal;
+            #   capped rows: only the kept cap_mask experts carry soft signal;
+            #   fallback rows: only the Top-1 expert carries soft signal.
+            # Padding rows are multiplied by zero so no gradient is sent to the
+            # gate or experts for padded tokens.  No selected gate weight is
+            # detached on this path.
+            valid_soft = valid_flat.to(soft.dtype)[:, None]
+            soft_valid = soft * valid_soft
+            soft_for_mask = torch.where(
+                over[:, None], soft_valid * cap_mask.to(soft.dtype), soft_valid
+            )
+            soft_for_mask = torch.where(
+                none_active[:, None], soft_valid * fb_mask.to(soft.dtype), soft_for_mask
+            )
+            ste_mask = hard_f + (soft_for_mask - soft_for_mask.detach())
+        else:
+            ste_mask = hard_f
+
+        # Normalised dispatch weights over selected experts only.  L_load uses
+        # the unnormalised probabilities above, never these weights.
+        # Rows without any selected expert (all-padding rows) get a finite
+        # uniform softmax first and are then zeroed explicitly, so the result
+        # and its gradients are finite everywhere.
+        neg_inf = torch.finfo(logits.dtype).min
+        any_selected = hard.any(dim=-1, keepdim=True)
+        safe_hard = hard | ~any_selected
+        masked_logits = logits.masked_fill(~safe_hard, neg_inf)
+        softmax_w = F.softmax(masked_logits, dim=-1)
+        softmax_w = softmax_w * safe_hard.to(softmax_w.dtype)
+        dense_weights = softmax_w * ste_mask
+        dense_weights = dense_weights.masked_fill(~valid_flat[:, None], 0.0)
+
+        indices = _indices_from_mask(hard, self.max_k)
+        weights = dense_weights.gather(1, indices.clamp(min=0))
+        weights = weights.masked_fill(indices < 0, 0.0)
+
+        # Statistics for bias updates / audits / L_load.  Counts are derived
+        # from the hard mask, never from probabilities.
+        aux_loss = None
+        if self.training:
+            local_counts = hard_f.detach().sum(dim=0)
+            # bias_counts receives the all-reduced count, so every rank performs
+            # the same loss-free bias update.
+            global_counts = all_reduce_sum_tensor(local_counts)
+            self.bias_counts.add_(global_counts.detach())
+            # audit_counts stays rank-local and is all-reduced by the callback.
+            self.audit_counts.add_(local_counts.detach())
+
+            probs_3d = probs.reshape(bsz, seq_len, e_l)
+            hard_3d = hard.reshape(bsz, seq_len, e_l)
+            load_loss = self._load_loss_from_probs(probs_3d, hard_3d, valid)
+            aux_loss = self.aux_loss_alpha * load_loss
+            self._pending_aux_loss = aux_loss
+
+        out = GateOutput(
+            indices=indices,
+            weights=weights,
+            hard_mask=ste_mask,
+            valid_token_mask=valid_flat,
+            probs=probs,
+            aux_loss=aux_loss,
         )
+        self.last_gate_output = out
+        return out
 
-    def forward(self, hidden_states: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """
-        MoE forward pass (Section 3.2, Eq. 7).
+    def pop_aux_loss(self) -> Optional[torch.Tensor]:
+        loss = self._pending_aux_loss
+        self._pending_aux_loss = None
+        return loss
 
-        Computes:
-            - Shared-expert output
-            - Top-Any routing weights and auxiliary loss from `FusedMoEGate`
-            - Weighted sum of activated routed experts
-            - Residual connection outside this module (in DecoderLayer)
+    @torch.no_grad()
+    def update_loss_free_bias(self) -> None:
+        """Loss-free update from all-reduced counts: target K_l / E_l.
+
+        Uses tensor ops only (no ``float(total)`` host sync) and keeps every
+        rank on the identical update because ``bias_counts`` was all-reduced.
         """
+        counts = self.bias_counts.float()
+        total = counts.sum()
+        safe_total = total.clamp_min(1.0)
+        target = safe_total / float(self.num_experts)
+        diff = counts - target
+        has_counts = (total > 0.0).to(diff.dtype)
+        self.expert_bias.sub_(
+            self.bias_update_rate * torch.sign(diff) * has_counts
+        )
+        self.bias_counts.zero_()
+
+    @torch.no_grad()
+    def compact(self, keep_indices: Sequence[int]) -> None:
+        """Physically slice experts' router tensors to ``keep_indices``."""
+        keep = [int(i) for i in keep_indices]
+        if not keep:
+            raise ValueError("Cannot compact a gate to zero experts")
+        device = self.gate_proj.weight.device
+        dtype = self.gate_proj.weight.dtype
+        idx = torch.tensor(keep, dtype=torch.long, device=device)
+        old = self.gate_proj
+        new_weight = old.weight.detach().index_select(0, idx).clone()
+        new_proj = nn.Linear(self.d_model, len(keep), bias=old.bias is not None, device=device, dtype=dtype)
+        with torch.no_grad():
+            new_proj.weight.copy_(new_weight)
+            if old.bias is not None:
+                new_proj.bias.copy_(old.bias.detach().index_select(0, idx))
+        self.gate_proj = new_proj
+
+        self.thresholds = nn.Parameter(
+            self.thresholds.detach().index_select(0, idx).clone(),
+            requires_grad=self.thresholds.requires_grad,
+        )
+        self.expert_bias = self.expert_bias.detach().index_select(0, idx).clone()
+        self.num_experts = len(keep)
+        self.n_routed_experts = len(keep)
+        self.max_k = max(1, min(int(self.max_k), self.num_experts))
+        self.min_k = max(1, min(int(self.min_k), self.num_experts))
+
+        # Slice long-horizon statistics for surviving experts so the next
+        # stage's pruning decisions inherit each survivor's relative usage
+        # and hysteresis streak.  Transient per-stage windows (bias/audit
+        # counts) reset to zero because a new window starts at the boundary.
+        self.register_buffer("is_active", torch.ones(self.num_experts, dtype=torch.bool), persistent=False)
+        self.register_buffer("bias_counts", torch.zeros(self.num_experts), persistent=False)
+        self.register_buffer("audit_counts", torch.zeros(self.num_experts), persistent=False)
+        self.register_buffer(
+            "usage_ema",
+            self.usage_ema.detach().to(dtype=torch.float64, device=idx.device)
+            .index_select(0, idx).clone(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "audit_low_streak",
+            self.audit_low_streak.detach().to(device=idx.device)
+            .index_select(0, idx).clone(),
+            persistent=False,
+        )
+        self._pending_aux_loss = None
+        self.last_gate_output = None
+
+
+class TopKGate(nn.Module):
+    """Baseline differentiable Top-K router with the same output contract."""
+
+    def __init__(self, config, layer_idx: int = 0, num_experts: Optional[int] = None):
+        super().__init__()
+        self.config = config
+        self.layer_idx = int(layer_idx)
+        self.d_model = int(config.hidden_size)
+        self.num_experts = int(num_experts if num_experts is not None else config.get_experts_for_layer(layer_idx))
+        self.n_routed_experts = self.num_experts
+        k = getattr(config, "num_experts_per_tok", None) or getattr(config, "max_active_k", MAX_ACTIVE_K)
+        self.max_k = max(1, min(int(k), self.num_experts))
+        self.gate_proj = nn.Linear(self.d_model, self.num_experts, bias=False)
+        self.norm_topk_prob = bool(getattr(config, "norm_topk_prob", True))
+        self.aux_loss_alpha = float(getattr(config, "aux_loss_alpha", 0.001))
+        self.seq_aux = bool(getattr(config, "seq_aux", True))
+        self.last_gate_output: Optional[GateOutput] = None
+        self._pending_aux_loss = None
+
+    def forward(self, x, valid_token_mask=None, attention_mask=None) -> GateOutput:
+        if x.dim() == 2:
+            bsz, seq_len = 1, x.shape[0]
+            x_3d = x.unsqueeze(0)
+        else:
+            bsz, seq_len, _ = x.shape
+            x_3d = x
+        if valid_token_mask is None and attention_mask is not None:
+            valid_token_mask = attention_mask
+        if valid_token_mask is None:
+            valid = torch.ones((bsz, seq_len), dtype=torch.bool, device=x.device)
+        else:
+            valid = valid_token_mask.to(device=x.device).bool().reshape(bsz, seq_len)
+        valid_flat = valid.reshape(-1)
+
+        x_flat = x_3d.reshape(-1, self.d_model)
+        logits = self.gate_proj(x_flat)
+        probs = F.softmax(logits.float(), dim=-1).to(logits.dtype)
+
+        # Original DeepSeekMoE fixed-Top-K semantics: take top-k of the
+        # full softmax probabilities (not a separate softmax over top logits)
+        # and renormalise only when norm_topk_prob=True.
+        top_scores, top_idx = torch.topk(probs, k=self.max_k, dim=-1)
+        if self.norm_topk_prob:
+            top_scores = top_scores / top_scores.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+        top_weights = top_scores
+        top_idx = torch.where(valid_flat[:, None], top_idx, torch.full_like(top_idx, -1))
+        top_weights = top_weights.masked_fill(top_idx < 0, 0.0)
+
+        hard = torch.zeros((x_flat.shape[0], self.num_experts), dtype=logits.dtype, device=logits.device)
+        safe_idx = top_idx.clamp(min=0)
+        hard.scatter_(1, safe_idx, (top_idx >= 0).to(logits.dtype))
+        hard = hard * valid_flat[:, None].to(logits.dtype)
+
+        dense_weights = torch.zeros_like(hard)
+        dense_weights.scatter_add_(1, safe_idx, top_weights * (top_idx >= 0).to(logits.dtype))
+        dense_weights = dense_weights.masked_fill(~valid_flat[:, None], 0.0)
+
+        aux_loss = None
+        if self.training:
+            aux_loss = self.aux_loss_alpha * compute_load_loss(
+                probs.reshape(bsz, seq_len, self.num_experts),
+                hard.reshape(bsz, seq_len, self.num_experts),
+                valid,
+                self.seq_aux,
+            )
+            self._pending_aux_loss = aux_loss
+
+        out = GateOutput(
+            indices=top_idx,
+            weights=top_weights,
+            hard_mask=hard,
+            valid_token_mask=valid_flat,
+            probs=probs,
+            aux_loss=aux_loss,
+        )
+        self.last_gate_output = out
+        return out
+
+    def pop_aux_loss(self):
+        loss = self._pending_aux_loss
+        self._pending_aux_loss = None
+        return loss
+
+
+# ---------------------------------------------------------------------------
+# MoE layer (works for both DYNMoE and baseline Top-K gates)
+# ---------------------------------------------------------------------------
+_grouped_expert_forward = grouped_expert_forward
+
+
+class OptimizedDeepSeekMoE(nn.Module):
+    """Dropless DeepSeekMoE layer with shared and routed experts."""
+
+    def __init__(self, config, layer_idx: int = 0, num_experts: Optional[int] = None):
+        super().__init__()
+        self.config = config
+        self.layer_idx = int(layer_idx)
+        e_l = int(num_experts if num_experts is not None else config.get_experts_for_layer(layer_idx))
+        self.num_experts = e_l
+        self.num_shared = int(config.n_shared_experts or 0)
+        self.d_model = int(config.hidden_size)
+
+        shared_inter = int(config.moe_intermediate_size) * max(1, self.num_shared)
+        self.shared_experts = DeepseekMoEFFN(config, intermediate_size=shared_inter) if self.num_shared > 0 else None
+
+        routing_type = str(getattr(config, "routing_type", "dynmoe")).lower()
+        if routing_type == "topk":
+            self.gate = TopKGate(config, layer_idx=layer_idx, num_experts=e_l)
+        else:
+            self.gate = FusedMoEGate(config, layer_idx=layer_idx, num_experts=e_l)
+        self.max_k = self.gate.max_k
+        self.experts = nn.ModuleList([DeepseekMoEFFN(config) for _ in range(e_l)])
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        token_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         bsz, seq_len, d_model = hidden_states.shape
-        T = bsz * seq_len
+        t = bsz * seq_len
+        shared_out = self.shared_experts(hidden_states) if self.shared_experts is not None else torch.zeros_like(hidden_states)
 
-        # Shared experts forward pass
-        shared_out = self.shared_experts(hidden_states)
+        flat_hidden = hidden_states.reshape(t, d_model)
+        flat_mask = token_mask.reshape(t) if token_mask is not None else None
+        gate_out = self.gate(flat_hidden, valid_token_mask=flat_mask)
 
-        # Get gating weights
-        routing_weights = self.gate(hidden_states)
-        aux_loss = self.gate.pop_aux_loss()
+        indices = gate_out.indices                      # [T, K], -1 inactive
+        weights = gate_out.weights                      # [T, K], 0 inactive
 
-        flat_hidden = hidden_states.reshape(T, d_model)
-        flat_weights = routing_weights.reshape(T, self.num_experts)
+        # Dropless token permutation + grouped expert GEMM over 0..E_l-1.
+        # One compaction sync per layer replaces E_l per-expert device checks.
+        flat_indices = indices.reshape(-1)
+        flat_weights = weights.reshape(-1)
+        assign_pos = torch.nonzero(flat_indices >= 0, as_tuple=False).reshape(-1)
+        if assign_pos.numel() == 0:
+            routed_output = flat_hidden.new_zeros((t, d_model))
+        else:
+            token_ids = (
+                torch.arange(t, device=flat_hidden.device)
+                .unsqueeze(1)
+                .expand(-1, indices.shape[1])
+                .reshape(-1)
+            )
+            assign_expert = flat_indices.index_select(0, assign_pos)
+            assign_token = token_ids.index_select(0, assign_pos)
+            assign_weight = flat_weights.index_select(0, assign_pos)
 
-        routed_output = torch.zeros_like(flat_hidden)
+            order = torch.argsort(assign_expert, stable=True)
+            sorted_expert = assign_expert.index_select(0, order)
+            sorted_token = assign_token.index_select(0, order)
+            sorted_weight = assign_weight.index_select(0, order)
 
-        # Capacity
-        capacity = max(2, int(math.ceil((T * self.max_k) / self.num_experts)) + 2)
-
-        for e in range(self.num_experts):
-            if not self.gate.is_active[e]:
-                continue
-
-            expert_weights = flat_weights[:, e]
-            
-            # Simple threshold-based selection
-            mask = expert_weights > 1e-4
-            idx = mask.nonzero(as_tuple=True)[0]
-            
-            if idx.numel() == 0:
-                continue
-
-            # Cap tokens
-            if idx.numel() > capacity:
-                w_sub = expert_weights[idx]
-                _, topk_local_idx = torch.topk(w_sub, k=capacity, sorted=False)
-                idx = idx[topk_local_idx]
-
-            tokens = flat_hidden.index_select(0, idx)
-            expert_out = self.experts[e](tokens)
-            w = expert_weights.index_select(0, idx).unsqueeze(-1)
-
-            routed_output.index_add_(0, idx, expert_out * w)
+            counts = torch.bincount(sorted_expert, minlength=self.num_experts)
+            offsets = counts.cumsum(0)  # cumulative end offset per surviving expert
+            sorted_tokens = flat_hidden.index_select(0, sorted_token)
+            out_sorted = _grouped_expert_forward(self.experts, sorted_tokens, offsets)
+            weighted = out_sorted * sorted_weight.unsqueeze(-1).to(out_sorted.dtype)
+            routed_output = flat_hidden.new_zeros((t, d_model)).index_add(
+                0, sorted_token, weighted
+            )
 
         output = shared_out + routed_output.view(bsz, seq_len, d_model)
-        return output, aux_loss
-        
-# Copied from transformers.models.llama.modeling_llama.repeat_kv
+        return output, gate_out.aux_loss
+
+
+# ---------------------------------------------------------------------------
+# Attention
+# ---------------------------------------------------------------------------
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """
-    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
-    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
-    """
     batch, num_key_value_heads, slen, head_dim = hidden_states.shape
     if n_rep == 1:
         return hidden_states
@@ -588,9 +664,8 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
-# Copied from transformers.models.llama.modeling_llama.LlamaAttention with Llama->Deepseek
 class DeepseekAttention(nn.Module):
-    """Multi-headed attention from 'Attention Is All You Need' paper"""
+    """Eager attention with correct KV-cache length handling."""
 
     def __init__(self, config: DeepseekConfig, layer_idx: Optional[int] = None):
         super().__init__()
@@ -598,27 +673,22 @@ class DeepseekAttention(nn.Module):
         self.layer_idx = layer_idx
         if layer_idx is None:
             logger.warning_once(
-                f"Instantiating {self.__class__.__name__} without passing `layer_idx` is not recommended and will "
-                "to errors during the forward call, if caching is used. Please make sure to provide a `layer_idx` "
-                "when creating this class."
+                f"Instantiating {self.__class__.__name__} without `layer_idx`; caching may fail."
             )
-
-        self.attention_dropout = config.attention_dropout
-        self.hidden_size = config.hidden_size
-        self.num_heads = config.num_attention_heads
+        self.attention_dropout = float(config.attention_dropout)
+        self.hidden_size = int(config.hidden_size)
+        self.num_heads = int(config.num_attention_heads)
         self.head_dim = self.hidden_size // self.num_heads
-        self.num_key_value_heads = config.num_key_value_heads
+        self.num_key_value_heads = int(config.num_key_value_heads)
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
-        self.max_position_embeddings = config.max_position_embeddings
-        self.rope_theta = config.rope_theta
+        self.max_position_embeddings = int(config.max_position_embeddings)
+        self.rope_theta = float(config.rope_theta)
         self.is_causal = True
-
-        if (self.head_dim * self.num_heads) != self.hidden_size:
+        if self.head_dim * self.num_heads != self.hidden_size:
             raise ValueError(
-                f"hidden_size must be divisible by num_heads (got `hidden_size`: {self.hidden_size}"
-                f" and `num_heads`: {self.num_heads})."
+                f"hidden_size must be divisible by num_heads (got hidden_size={self.hidden_size}, "
+                f"num_heads={self.num_heads})."
             )
-
         self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=config.attention_bias)
         self.k_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias)
         self.v_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias)
@@ -626,7 +696,6 @@ class DeepseekAttention(nn.Module):
         self._init_rope()
 
     def _init_rope(self):
-        """Initializes the RoPE module, optionally with linear or dynamic NTK scaling."""
         if self.config.rope_scaling is None:
             self.rotary_emb = DeepseekRotaryEmbedding(
                 self.head_dim,
@@ -654,7 +723,6 @@ class DeepseekAttention(nn.Module):
                 raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
 
     def _shape(self, tensor: torch.Tensor, seq_len: int, bsz: int):
-        """Reshapes a tensor to [bsz, num_heads, seq_len, head_dim]."""
         return tensor.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
 
     def forward(
@@ -666,314 +734,48 @@ class DeepseekAttention(nn.Module):
         output_attentions: bool = False,
         use_cache: bool = False,
         **kwargs,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-        if "padding_mask" in kwargs:
-            warnings.warn(
-                "Passing `padding_mask` is deprecated and will be removed in v4.37. Please make sure use `attention_mask` instead.`"
-            )
-
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Any]]:
         bsz, q_len, _ = hidden_states.size()
-
-        if self.config.pretraining_tp > 1:
-            key_value_slicing = (self.num_key_value_heads * self.head_dim) // self.config.pretraining_tp
-            query_slices = self.q_proj.weight.split(
-                (self.num_heads * self.head_dim) // self.config.pretraining_tp, dim=0
-            )
-            key_slices = self.k_proj.weight.split(key_value_slicing, dim=0)
-            value_slices = self.v_proj.weight.split(key_value_slicing, dim=0)
-
-            query_states = [F.linear(hidden_states, query_slices[i]) for i in range(self.config.pretraining_tp)]
-            query_states = torch.cat(query_states, dim=-1)
-
-            key_states = [F.linear(hidden_states, key_slices[i]) for i in range(self.config.pretraining_tp)]
-            key_states = torch.cat(key_states, dim=-1)
-
-            value_states = [F.linear(hidden_states, value_slices[i]) for i in range(self.config.pretraining_tp)]
-            value_states = torch.cat(value_states, dim=-1)
-
-        else:
-            query_states = self.q_proj(hidden_states)
-            key_states = self.k_proj(hidden_states)
-            value_states = self.v_proj(hidden_states)
+        query_states = self.q_proj(hidden_states)
+        key_states = self.k_proj(hidden_states)
+        value_states = self.v_proj(hidden_states)
 
         query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
         key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
         value_states = value_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
 
-        kv_seq_len = key_states.shape[-2]
-        if past_key_value is not None:
-            if self.layer_idx is None:
-                raise ValueError(
-                    f"The cache structure has changed since version v4.36. If you are using {self.__class__.__name__} "
-                    "for auto-regressive decoding with k/v caching, please make sure to initialize the attention class "
-                    "with a layer index."
-                )
-            kv_seq_len += past_key_value.get_usable_length(kv_seq_len, self.layer_idx)
+        past_len = _cache_seq_length(past_key_value, self.layer_idx or 0)
+        kv_seq_len = past_len + q_len
         cos, sin = self.rotary_emb(value_states, seq_len=kv_seq_len)
+        if position_ids is None:
+            position_ids = torch.arange(past_len, past_len + q_len, device=hidden_states.device).unsqueeze(0)
+            position_ids = position_ids.expand(bsz, -1)
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, position_ids)
 
         if past_key_value is not None:
-            cache_kwargs = {"sin": sin, "cos": cos}  # Specific to RoPE models
-            key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
+            cache_kwargs = {"sin": sin, "cos": cos}
+            key_states, value_states = past_key_value.update(
+                key_states, value_states, int(self.layer_idx or 0), cache_kwargs
+            )
+        present_key_value = past_key_value
 
         key_states = repeat_kv(key_states, self.num_key_value_groups)
         value_states = repeat_kv(value_states, self.num_key_value_groups)
 
         attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) / math.sqrt(self.head_dim)
-
-        if attn_weights.size() != (bsz, self.num_heads, q_len, kv_seq_len):
-            raise ValueError(
-                f"Attention weights should be of size {(bsz, self.num_heads, q_len, kv_seq_len)}, but is"
-                f" {attn_weights.size()}"
-            )
-
         if attention_mask is not None:
-            if attention_mask.size() != (bsz, 1, q_len, kv_seq_len):
-                raise ValueError(
-                    f"Attention mask should be of size {(bsz, 1, q_len, kv_seq_len)}, but is {attention_mask.size()}"
-                )
-            attn_weights = attn_weights + attention_mask
-
-        # upcast attention to fp32
-        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
-        attn_weights = nn.functional.dropout(attn_weights, p=self.attention_dropout, training=self.training)
+            attn_weights = attn_weights + attention_mask.to(attn_weights.dtype)
+        attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
+        attn_weights = F.dropout(attn_weights, p=self.attention_dropout, training=self.training)
         attn_output = torch.matmul(attn_weights, value_states)
-
-        if attn_output.size() != (bsz, self.num_heads, q_len, self.head_dim):
-            raise ValueError(
-                f"`attn_output` should be of size {(bsz, self.num_heads, q_len, self.head_dim)}, but is"
-                f" {attn_output.size()}"
-            )
-
-        attn_output = attn_output.transpose(1, 2).contiguous()
-
-        attn_output = attn_output.reshape(bsz, q_len, self.hidden_size)
-
-        if self.config.pretraining_tp > 1:
-            attn_output = attn_output.split(self.hidden_size // self.config.pretraining_tp, dim=2)
-            o_proj_slices = self.o_proj.weight.split(self.hidden_size // self.config.pretraining_tp, dim=1)
-            attn_output = sum([F.linear(attn_output[i], o_proj_slices[i]) for i in range(self.config.pretraining_tp)])
-        else:
-            attn_output = self.o_proj(attn_output)
-
-        if not output_attentions:
-            attn_weights = None
-
-        return attn_output, attn_weights, past_key_value
-
-
-# Copied from transformers.models.llama.modeling_llama.LlamaFlashAttention2 with Llama->Deepseek
-class DeepseekFlashAttention2(DeepseekAttention):
-    """
-    Deepseek flash attention module. This module inherits from `DeepseekAttention` as the weights of the module stays
-    untouched. The only required change would be on the forward pass where it needs to correctly call the public API of
-    flash attention and deal with padding tokens in case the input contains any of them.
-    """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        # TODO: Should be removed once Flash Attention for RoCm is bumped to 2.1.
-        # flash_attn<2.1 generates top-left aligned causal mask, while what is needed here is bottom-right alignement, that was made default for flash_attn>=2.1. This attribute is used to handle this difference. Reference: https://github.com/Dao-AILab/flash-attention/releases/tag/v2.1.0.
-        # Beware that with flash_attn<2.1, using q_seqlen != k_seqlen (except for the case q_seqlen == 1) produces a wrong mask (top-left).
-        self._flash_attn_uses_top_left_mask = not is_flash_attn_greater_or_equal_2_10()
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        attention_mask: Optional[torch.LongTensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_value: Optional[Cache] = None,
-        output_attentions: bool = False,
-        use_cache: bool = False,
-        **kwargs,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-        # DeepseekFlashAttention2 attention does not support output_attentions
-        if "padding_mask" in kwargs:
-            warnings.warn(
-                "Passing `padding_mask` is deprecated and will be removed in v4.37. Please make sure use `attention_mask` instead.`"
-            )
-
-            # overwrite attention_mask with padding_mask
-            attention_mask = kwargs.pop("padding_mask")
-
-        output_attentions = False
-
-        bsz, q_len, _ = hidden_states.size()
-
-        query_states = self.q_proj(hidden_states)
-        key_states = self.k_proj(hidden_states)
-        value_states = self.v_proj(hidden_states)
-
-        # Flash attention requires the input to have the shape
-        # batch_size x seq_length x head_dim x hidden_dim
-        # therefore we just need to keep the original shape
-        query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
-        key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
-        value_states = value_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
-
-        kv_seq_len = key_states.shape[-2]
-        if past_key_value is not None:
-            kv_seq_len += past_key_value.get_usable_length(kv_seq_len, self.layer_idx)
-        cos, sin = self.rotary_emb(value_states, seq_len=kv_seq_len)
-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, position_ids)
-
-        if past_key_value is not None:
-            cache_kwargs = {"sin": sin, "cos": cos}  # Specific to RoPE models
-            key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
-
-        # TODO: These transpose are quite inefficient but Flash Attention requires the layout [batch_size, sequence_length, num_heads, head_dim]. We would need to refactor the KV cache
-        # to be able to avoid many of these transpose/reshape/view.
-        query_states = query_states.transpose(1, 2)
-        key_states = key_states.transpose(1, 2)
-        value_states = value_states.transpose(1, 2)
-
-        dropout_rate = self.attention_dropout if self.training else 0.0
-
-        # In PEFT, usually we cast the layer norms in float32 for training stability reasons
-        # therefore the input hidden states gets silently casted in float32. Hence, we need
-        # cast them back in the correct dtype just to be sure everything works as expected.
-        # This might slowdown training & inference so it is recommended to not cast the LayerNorms
-        # in fp32. (DeepseekRMSNorm handles it correctly)
-
-        input_dtype = query_states.dtype
-        if input_dtype == torch.float32:
-            # Handle the case where the model is quantized
-            if hasattr(self.config, "_pre_quantization_dtype"):
-                target_dtype = self.config._pre_quantization_dtype
-            elif torch.is_autocast_enabled():
-                target_dtype = torch.get_autocast_gpu_dtype()
-            else:
-                target_dtype = self.q_proj.weight.dtype
-
-            logger.warning_once(
-                f"The input hidden states seems to be silently casted in float32, this might be related to"
-                f" the fact you have upcasted embedding or layer norm layers in float32. We will cast back the input in"
-                f" {target_dtype}."
-            )
-
-            query_states = query_states.to(target_dtype)
-            key_states = key_states.to(target_dtype)
-            value_states = value_states.to(target_dtype)
-
-        attn_output = self._flash_attention_forward(
-            query_states, key_states, value_states, attention_mask, q_len, dropout=dropout_rate
-        )
-
-        attn_output = attn_output.reshape(bsz, q_len, self.hidden_size).contiguous()
+        attn_output = attn_output.transpose(1, 2).contiguous().reshape(bsz, q_len, self.hidden_size)
         attn_output = self.o_proj(attn_output)
-
-        if not output_attentions:
-            attn_weights = None
-
-        return attn_output, attn_weights, past_key_value
-
-    def _flash_attention_forward(
-        self, query_states, key_states, value_states, attention_mask, query_length, dropout=0.0, softmax_scale=None
-    ):
-        """
-        Calls the forward method of Flash Attention - if the input hidden states contain at least one padding token
-        first unpad the input, then computes the attention scores and pad the final attention scores.
-        Args:
-            query_states (`torch.Tensor`):
-                Input query states to be passed to Flash Attention API
-            key_states (`torch.Tensor`):
-                Input key states to be passed to Flash Attention API
-            value_states (`torch.Tensor`):
-                Input value states to be passed to Flash Attention API
-            attention_mask (`torch.Tensor`):
-                The padding mask - corresponds to a tensor of size `(batch_size, seq_len)` where 0 stands for the
-                position of padding tokens and 1 for the position of non-padding tokens.
-            dropout (`int`, *optional*):
-                Attention dropout
-            softmax_scale (`float`, *optional*):
-                The scaling of QK^T before applying softmax. Default to 1 / sqrt(head_dim)
-        """
-        if not self._flash_attn_uses_top_left_mask:
-            causal = self.is_causal
-        else:
-            # TODO: Remove the `query_length != 1` check once Flash Attention for RoCm is bumped to 2.1. For details, please see the comment in DeepseekFlashAttention2 __init__.
-            causal = self.is_causal and query_length != 1
-
-        # Contains at least one padding token in the sequence
-        if attention_mask is not None:
-            batch_size = query_states.shape[0]
-            query_states, key_states, value_states, indices_q, cu_seq_lens, max_seq_lens = self._upad_input(
-                query_states, key_states, value_states, attention_mask, query_length
-            )
-
-            cu_seqlens_q, cu_seqlens_k = cu_seq_lens
-            max_seqlen_in_batch_q, max_seqlen_in_batch_k = max_seq_lens
-
-            attn_output_unpad = flash_attn_varlen_func(
-                query_states,
-                key_states,
-                value_states,
-                cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_k=cu_seqlens_k,
-                max_seqlen_q=max_seqlen_in_batch_q,
-                max_seqlen_k=max_seqlen_in_batch_k,
-                dropout_p=dropout,
-                softmax_scale=softmax_scale,
-                causal=causal,
-            )
-
-            attn_output = pad_input(attn_output_unpad, indices_q, batch_size, query_length)
-        else:
-            attn_output = flash_attn_func(
-                query_states, key_states, value_states, dropout, softmax_scale=softmax_scale, causal=causal
-            )
-
-        return attn_output
-
-    def _upad_input(self, query_layer, key_layer, value_layer, attention_mask, query_length):
-        indices_k, cu_seqlens_k, max_seqlen_in_batch_k = _get_unpad_data(attention_mask)
-        batch_size, kv_seq_len, num_key_value_heads, head_dim = key_layer.shape
-
-        key_layer = index_first_axis(
-            key_layer.reshape(batch_size * kv_seq_len, num_key_value_heads, head_dim), indices_k
-        )
-        value_layer = index_first_axis(
-            value_layer.reshape(batch_size * kv_seq_len, num_key_value_heads, head_dim), indices_k
-        )
-        if query_length == kv_seq_len:
-            query_layer = index_first_axis(
-                query_layer.reshape(batch_size * kv_seq_len, self.num_heads, head_dim), indices_k
-            )
-            cu_seqlens_q = cu_seqlens_k
-            max_seqlen_in_batch_q = max_seqlen_in_batch_k
-            indices_q = indices_k
-        elif query_length == 1:
-            max_seqlen_in_batch_q = 1
-            cu_seqlens_q = torch.arange(
-                batch_size + 1, dtype=torch.int32, device=query_layer.device
-            )  # There is a memcpy here, that is very bad.
-            indices_q = cu_seqlens_q[:-1]
-            query_layer = query_layer.squeeze(1)
-        else:
-            # The -q_len: slice assumes left padding.
-            attention_mask = attention_mask[:, -query_length:]
-            query_layer, indices_q, cu_seqlens_q, max_seqlen_in_batch_q = unpad_input(query_layer, attention_mask)
-
-        return (
-            query_layer,
-            key_layer,
-            value_layer,
-            indices_q,
-            (cu_seqlens_q, cu_seqlens_k),
-            (max_seqlen_in_batch_q, max_seqlen_in_batch_k),
-        )
+        return attn_output, (attn_weights if output_attentions else None), present_key_value
 
 
-# Copied from transformers.models.llama.modeling_llama.LlamaSdpaAttention with Llama->Deepseek
 class DeepseekSdpaAttention(DeepseekAttention):
-    """
-    Deepseek attention module using torch.nn.functional.scaled_dot_product_attention. This module inherits from
-    `DeepseekAttention` as the weights of the module stays untouched. The only changes are on the forward pass to adapt to
-    SDPA API.
-    """
+    """SDPA attention; also supports additive 4-D masks produced by the model."""
 
-    # Adapted from DeepseekAttention.forward
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -982,105 +784,92 @@ class DeepseekSdpaAttention(DeepseekAttention):
         past_key_value: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+        **kwargs,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Any]]:
         if output_attentions:
-            # TODO: Improve this warning with e.g. `model.config.attn_implementation = "manual"` once this is implemented.
-            logger.warning_once(
-                "DeepseekModel is using DeepseekSdpaAttention, but `torch.nn.functional.scaled_dot_product_attention` does not support `output_attentions=True`. Falling back to the manual attention implementation, "
-                'but specifying the manual implementation will be required from Transformers version v5.0.0 onwards. This warning can be removed using the argument `attn_implementation="eager"` when loading the model.'
-            )
             return super().forward(
-                hidden_states=hidden_states,
+                hidden_states,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 past_key_value=past_key_value,
-                output_attentions=output_attentions,
+                output_attentions=True,
                 use_cache=use_cache,
+                **kwargs,
             )
 
         bsz, q_len, _ = hidden_states.size()
-
         query_states = self.q_proj(hidden_states)
         key_states = self.k_proj(hidden_states)
         value_states = self.v_proj(hidden_states)
-
         query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
         key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
         value_states = value_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
 
-        kv_seq_len = key_states.shape[-2]
-        if past_key_value is not None:
-            kv_seq_len += past_key_value.get_usable_length(kv_seq_len, self.layer_idx)
+        past_len = _cache_seq_length(past_key_value, self.layer_idx or 0)
+        kv_seq_len = past_len + q_len
         cos, sin = self.rotary_emb(value_states, seq_len=kv_seq_len)
-
+        if position_ids is None:
+            position_ids = torch.arange(past_len, past_len + q_len, device=hidden_states.device).unsqueeze(0)
+            position_ids = position_ids.expand(bsz, -1)
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, position_ids)
 
         if past_key_value is not None:
-            cache_kwargs = {"sin": sin, "cos": cos}  # Specific to RoPE models
-            key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
+            cache_kwargs = {"sin": sin, "cos": cos}
+            key_states, value_states = past_key_value.update(
+                key_states, value_states, int(self.layer_idx or 0), cache_kwargs
+            )
+        present_key_value = past_key_value
 
         key_states = repeat_kv(key_states, self.num_key_value_groups)
         value_states = repeat_kv(value_states, self.num_key_value_groups)
 
-        if attention_mask is not None:
-            if attention_mask.size() != (bsz, 1, q_len, kv_seq_len):
-                raise ValueError(
-                    f"Attention mask should be of size {(bsz, 1, q_len, kv_seq_len)}, but is {attention_mask.size()}"
-                )
-
-        # SDPA with memory-efficient backend is currently (torch==2.1.2) bugged with non-contiguous inputs with custom attn_mask,
-        # Reference: https://github.com/pytorch/pytorch/issues/112577.
-        if query_states.device.type == "cuda" and attention_mask is not None:
-            query_states = query_states.contiguous()
-            key_states = key_states.contiguous()
-            value_states = value_states.contiguous()
-
-        attn_output = torch.nn.functional.scaled_dot_product_attention(
+        dropout_p = self.attention_dropout if self.training else 0.0
+        attn_mask = attention_mask
+        is_causal = False
+        if attn_mask is None:
+            is_causal = q_len > 1 and past_len == 0
+        attn_output = F.scaled_dot_product_attention(
             query_states,
             key_states,
             value_states,
-            attn_mask=attention_mask,
-            dropout_p=self.attention_dropout if self.training else 0.0,
-            # The q_len > 1 is necessary to match with AttentionMaskConverter.to_causal_4d that does not create a causal mask in case q_len == 1.
-            is_causal=self.is_causal and attention_mask is None and q_len > 1,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
         )
-
-        attn_output = attn_output.transpose(1, 2).contiguous()
-        attn_output = attn_output.reshape(bsz, q_len, self.hidden_size)
-
+        attn_output = attn_output.transpose(1, 2).contiguous().reshape(bsz, q_len, self.hidden_size)
         attn_output = self.o_proj(attn_output)
+        return attn_output, None, present_key_value
 
-        return attn_output, None, past_key_value
+
+# FlashAttention2 is optional in this environment; SDPA is the supported path.
+DeepseekFlashAttention2 = DeepseekSdpaAttention
 
 
-Deepseek_ATTENTION_CLASSES = {
-    "eager": DeepseekAttention,
-    "flash_attention_2": DeepseekFlashAttention2,
-    "sdpa": DeepseekSdpaAttention,
-}
-
-# DeepseekDecoderLayer — unpacks (output, aux_loss) from the MoE layer
+# ---------------------------------------------------------------------------
+# Decoder layer / model
+# ---------------------------------------------------------------------------
 class DeepseekDecoderLayer(nn.Module):
-    """
-    DeepSeek decoder layer.
-
-    If the layer is a MoE layer, it uses `OptimizedDeepSeekMoE`, which returns
-    both the layer output and the DYNMoE auxiliary loss (Eq. 8–10). The
-    auxiliary loss is propagated upward and added to the final language-model
-    loss in `DeepseekForCausalLM`.
-    """
     def __init__(self, config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
-        self.self_attn = DeepseekSdpaAttention(config=config, layer_idx=layer_idx)
+        self.layer_idx = int(layer_idx)
+        attn_impl = getattr(config, "_attn_implementation", "sdpa")
+        if attn_impl == "sdpa":
+            self.self_attn = DeepseekSdpaAttention(config=config, layer_idx=layer_idx)
+        else:
+            self.self_attn = DeepseekAttention(config=config, layer_idx=layer_idx)
 
         is_moe = (
             config.n_routed_experts is not None
-            and layer_idx >= config.first_k_dense_replace
-            and layer_idx % config.moe_layer_freq == 0
+            and layer_idx >= int(config.first_k_dense_replace)
+            and layer_idx % max(1, int(config.moe_layer_freq)) == 0
         )
-        self.mlp = OptimizedDeepSeekMoE(config) if is_moe else DeepseekMLP(config)
-        self.is_moe = is_moe
+        self.is_moe = bool(is_moe)
+        if is_moe:
+            e_l = config.get_experts_for_layer(layer_idx)
+            self.mlp = OptimizedDeepSeekMoE(config, layer_idx=layer_idx, num_experts=e_l)
+        else:
+            self.mlp = DeepseekMLP(config)
 
         self.input_layernorm = DeepseekRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = DeepseekRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1090,14 +879,14 @@ class DeepseekDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
-        past_key_value: Optional[Tuple[torch.Tensor]] = None,
+        past_key_value: Optional[Any] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
+        token_mask: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-
         hidden_states, self_attn_weights, present_key_value = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
@@ -1105,19 +894,16 @@ class DeepseekDecoderLayer(nn.Module):
             past_key_value=past_key_value,
             output_attentions=output_attentions,
             use_cache=use_cache,
-            **kwargs,
         )
         hidden_states = residual + hidden_states
 
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-
         layer_aux_loss = None
         if self.is_moe:
-            hidden_states, layer_aux_loss = self.mlp(hidden_states)
+            hidden_states, layer_aux_loss = self.mlp(hidden_states, token_mask=token_mask)
         else:
             hidden_states = self.mlp(hidden_states)
-
         hidden_states = residual + hidden_states
 
         outputs = (hidden_states, layer_aux_loss)
@@ -1125,39 +911,50 @@ class DeepseekDecoderLayer(nn.Module):
             outputs += (self_attn_weights,)
         if use_cache:
             outputs += (present_key_value,)
-
         return outputs
 
 
-Deepseek_START_DOCSTRING = r"""
-    This model inherits from [`PreTrainedModel`]. Check the superclass documentation for the generic methods the
-    library implements for all its model (such as downloading or saving, resizing the input embeddings, pruning heads
-    etc.)
-    This model is also a PyTorch [torch.nn.Module](https://pytorch.org/docs/stable/nn.html#torch.nn.Module) subclass.
-    Use it as a regular PyTorch Module and refer to the PyTorch documentation for all matter related to general usage
-    and behavior.
-    Parameters:
-        config ([`DeepseekConfig`]):
-            Model configuration class with all the parameters of the model. Initializing with a config file does not
-            load the weights associated with the model, only the configuration. Check out the
-            [`~PreTrainedModel.from_pretrained`] method to load the model weights.
-"""
+def _build_4d_causal_mask(
+    attention_mask: Optional[torch.Tensor],
+    batch_size: int,
+    seq_len: int,
+    past_len: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    """Build an additive [B, 1, S, past+S] causal mask from a 2-D mask."""
+    total_len = past_len + seq_len
+    causal = torch.ones((seq_len, total_len), dtype=torch.bool, device=device).tril(diagonal=past_len)
+    if attention_mask is None:
+        if past_len == 0:
+            return None
+        mask = causal.unsqueeze(0).expand(batch_size, -1, -1)
+    else:
+        am = attention_mask.to(device)
+        if am.dim() == 4:
+            return am.to(dtype)
+        am = am.reshape(batch_size, -1).bool()
+        if am.shape[1] == seq_len and past_len > 0:
+            prefix = torch.ones((batch_size, past_len), dtype=torch.bool, device=device)
+            am = torch.cat([prefix, am], dim=1)
+        if am.shape[1] > total_len:
+            am = am[:, -total_len:]
+        elif am.shape[1] < total_len:
+            prefix = torch.ones((batch_size, total_len - am.shape[1]), dtype=torch.bool, device=device)
+            am = torch.cat([prefix, am], dim=1)
+        mask = am[:, None, None, :] & causal.unsqueeze(0).unsqueeze(0)
+        mask = mask.expand(batch_size, 1, seq_len, total_len)
+    additive = torch.zeros(mask.shape, dtype=dtype, device=device)
+    additive.masked_fill_(~mask, torch.finfo(dtype).min)
+    return additive
 
 
-@add_start_docstrings(
-    "The bare Deepseek Model outputting raw hidden-states without any specific head on top.",
-    Deepseek_START_DOCSTRING,
-)
 class DeepseekPreTrainedModel(PreTrainedModel):
-    """
-    Base class for DeepSeek models with DYNMoE routing support.
-    """
     config_class = DeepseekConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["DeepseekDecoderLayer"]
     _skip_keys_device_placement = "past_key_values"
-    _supports_flash_attn_2 = True
     _supports_sdpa = True
     _supports_cache_class = True
 
@@ -1173,92 +970,26 @@ class DeepseekPreTrainedModel(PreTrainedModel):
                 module.weight.data[module.padding_idx].zero_()
 
 
-Deepseek_INPUTS_DOCSTRING = r"""
-    Args:
-        input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
-            Indices of input sequence tokens in the vocabulary. Padding will be ignored by default should you provide
-            it.
-            Indices can be obtained using [`AutoTokenizer`]. See [`PreTrainedTokenizer.encode`] and
-            [`PreTrainedTokenizer.__call__`] for details.
-            [What are input IDs?](../glossary#input-ids)
-        attention_mask (`torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Mask to avoid performing attention on padding token indices. Mask values selected in `[0, 1]`:
-            - 1 for tokens that are **not masked**,
-            - 0 for tokens that are **masked**.
-            [What are attention masks?](../glossary#attention-mask)
-            Indices can be obtained using [`AutoTokenizer`]. See [`PreTrainedTokenizer.encode`] and
-            [`PreTrainedTokenizer.__call__`] for details.
-            If `past_key_values` is used, optionally only the last `input_ids` have to be input (see
-            `past_key_values`).
-            If you want to change padding behavior, you should read [`modeling_opt._prepare_decoder_attention_mask`]
-            and modify to your needs. See diagram 1 in [the paper](https://arxiv.org/abs/1910.13461) for more
-            information on the default strategy.
-            - 1 indicates the head is **not masked**,
-            - 0 indicates the head is **masked**.
-        position_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Indices of positions of each input sequence tokens in the position embeddings. Selected in the range `[0,
-            config.n_positions - 1]`.
-            [What are position IDs?](../glossary#position-ids)
-        past_key_values (`Cache` or `tuple(tuple(torch.FloatTensor))`, *optional*):
-            Pre-computed hidden-states (key and values in the self-attention blocks and in the cross-attention
-            blocks) that can be used to speed up sequential decoding. This typically consists in the `past_key_values`
-            returned by the model at a previous stage of decoding, when `use_cache=True` or `config.use_cache=True`.
-            Two formats are allowed:
-            - a [`~cache_utils.Cache`] instance;
-            - Tuple of `tuple(torch.FloatTensor)` of length `config.n_layers`, with each tuple having 2 tensors of
-            shape `(batch_size, num_heads, sequence_length, embed_size_per_head)`). This is also known as the legacy
-            cache format.
-            The model will output the same cache format that is fed as input. If no `past_key_values` are passed, the
-            legacy cache format will be returned.
-            If `past_key_values` are used, the user can optionally input only the last `input_ids` (those that don't
-            have their past key value states given to this model) of shape `(batch_size, 1)` instead of all `input_ids`
-            of shape `(batch_size, sequence_length)`.
-        inputs_embeds (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
-            Optionally, instead of passing `input_ids` you can choose to directly pass an embedded representation. This
-            is useful if you want more control over how to convert `input_ids` indices into associated vectors than the
-            model's internal embedding lookup matrix.
-        use_cache (`bool`, *optional*):
-            If set to `True`, `past_key_values` key value states are returned and can be used to speed up decoding (see
-            `past_key_values`).
-        output_attentions (`bool`, *optional*):
-            Whether or not to return the attentions tensors of all attention layers. See `attentions` under returned
-            tensors for more detail.
-        output_hidden_states (`bool`, *optional*):
-            Whether or not to return the hidden states of all layers. See `hidden_states` under returned tensors for
-            more detail.
-        return_dict (`bool`, *optional*):
-            Whether or not to return a [`~utils.ModelOutput`] instead of a plain tuple.
-"""
-
-
-@add_start_docstrings(
-    "The bare Deepseek Model outputting raw hidden-states without any specific head on top.",
-    Deepseek_START_DOCSTRING,
-)
 class DeepseekModel(DeepseekPreTrainedModel):
-    """
-    DeepSeek transformer backbone with DYNMoE Top-Any routing in MoE layers.
-
-    The model accumulates auxiliary losses returned by MoE decoder layers and
-    stores the total in `self._last_aux_loss`, which is later added to the
-    language-model loss in `DeepseekForCausalLM`.
-    """
     def __init__(self, config):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
-
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, self.padding_idx)
         self.layers = nn.ModuleList(
             [DeepseekDecoderLayer(config, idx) for idx in range(config.num_hidden_layers)]
         )
-        self._use_sdpa = config._attn_implementation == "sdpa"
-        self._use_flash_attention_2 = config._attn_implementation == "flash_attention_2"
+        self._use_sdpa = getattr(config, "_attn_implementation", "sdpa") == "sdpa"
         self.norm = DeepseekRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-        # Enable gradient checkpointing by default (can be disabled via config)
-        self.gradient_checkpointing = getattr(config, "gradient_checkpointing", True)
+        self.gradient_checkpointing = bool(getattr(config, "gradient_checkpointing", False))
+        self._last_aux_loss = None
         self.post_init()
+
+    def get_input_embeddings(self):
+        return self.embed_tokens
+
+    def set_input_embeddings(self, value):
+        self.embed_tokens = value
 
     def forward(
         self,
@@ -1279,7 +1010,7 @@ class DeepseekModel(DeepseekPreTrainedModel):
 
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("Cannot specify both input_ids and inputs_embeds")
-        elif input_ids is not None:
+        if input_ids is not None:
             batch_size, seq_length = input_ids.shape[:2]
         elif inputs_embeds is not None:
             batch_size, seq_length = inputs_embeds.shape[:2]
@@ -1287,81 +1018,141 @@ class DeepseekModel(DeepseekPreTrainedModel):
             raise ValueError("You must specify either input_ids or inputs_embeds")
 
         if self.gradient_checkpointing and self.training:
-            use_cache = False   # checkpointing incompatible with caching
+            use_cache = False
+
+        # Accept legacy ``(k, v)`` tuple caches as well as Cache objects.  The
+        # attention layers always call ``Cache.update``; converting once here
+        # fixes KV-cache propagation instead of silently dropping layer past.
+        if past_key_values is not None and not isinstance(past_key_values, Cache):
+            converted = None
+            from_legacy = getattr(DynamicCache, "from_legacy_cache", None)
+            if from_legacy is not None:
+                try:
+                    converted = from_legacy(past_key_values)
+                except Exception:
+                    converted = None
+            if converted is None:
+                # Build the cache manually on transformers versions without
+                # ``from_legacy_cache`` so attention layers always receive a
+                # Cache with ``.update(...)`` instead of a raw tuple.
+                try:
+                    manual = DynamicCache()
+                    for layer_idx, layer_past in enumerate(past_key_values):
+                        if isinstance(layer_past, (tuple, list)) and len(layer_past) >= 2:
+                            manual.update(layer_past[0], layer_past[1], layer_idx, {})
+                    converted = manual
+                except Exception:
+                    converted = None
+            if converted is not None:
+                past_key_values = converted
+        elif use_cache and past_key_values is None:
+            # Start a fresh cache object so every attention layer writes its
+            # K/V into the same cache and returns it to the caller.
+            past_key_values = DynamicCache()
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        if position_ids is None:
-            device = inputs_embeds.device
-            position_ids = torch.arange(0, seq_length, dtype=torch.long, device=device).unsqueeze(0)
+        past_len = _cache_seq_length(past_key_values, 0) if past_key_values is not None else 0
 
-        # Standard SDPA Causal Attention Masking
-        if self._use_sdpa and not output_attentions:
-            attention_mask = _prepare_4d_causal_attention_mask_for_sdpa(
-                attention_mask, (batch_size, seq_length), inputs_embeds, 0
-            )
+        if position_ids is None:
+            position_ids = torch.arange(past_len, past_len + seq_length, dtype=torch.long, device=inputs_embeds.device)
+            position_ids = position_ids.unsqueeze(0).expand(batch_size, -1)
+
+        # Keep a 2-D valid-token mask for routing before building the 4-D mask.
+        if attention_mask is not None and attention_mask.dim() == 2:
+            token_mask = attention_mask[:, -seq_length:].bool()
+            if token_mask.shape[1] < seq_length:
+                pad = torch.ones((batch_size, seq_length - token_mask.shape[1]), dtype=torch.bool, device=token_mask.device)
+                token_mask = torch.cat([pad, token_mask], dim=1)
+        else:
+            token_mask = torch.ones((batch_size, seq_length), dtype=torch.bool, device=inputs_embeds.device)
+
+        causal_mask = _build_4d_causal_mask(
+            attention_mask,
+            batch_size=batch_size,
+            seq_len=seq_length,
+            past_len=past_len,
+            dtype=inputs_embeds.dtype,
+            device=inputs_embeds.device,
+        )
 
         hidden_states = inputs_embeds
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
         total_aux_loss = None
 
-        for decoder_layer in self.layers:
+        # Cache handling: DynamicCache mutates in place; legacy tuples are
+        # collected per layer.
+        cache_is_object = isinstance(past_key_values, Cache)
+        next_decoder_cache = None if cache_is_object else (() if use_cache else None)
+
+        for layer_idx, decoder_layer in enumerate(self.layers):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
-            # Gradient Checkpointing
+            if cache_is_object:
+                layer_past = past_key_values if use_cache else None
+            elif past_key_values is not None and use_cache:
+                layer_past = past_key_values[layer_idx] if layer_idx < len(past_key_values) else None
+            else:
+                layer_past = None
+
             if self.gradient_checkpointing and self.training:
                 layer_outputs = torch.utils.checkpoint.checkpoint(
                     decoder_layer,
                     hidden_states,
-                    attention_mask,
+                    causal_mask,
                     position_ids,
-                    past_key_values,
+                    layer_past,
                     output_attentions,
                     use_cache,
+                    token_mask,
                     use_reentrant=False,
                 )
             else:
                 layer_outputs = decoder_layer(
                     hidden_states,
-                    attention_mask=attention_mask,
+                    attention_mask=causal_mask,
                     position_ids=position_ids,
-                    past_key_value=past_key_values,
+                    past_key_value=layer_past,
                     output_attentions=output_attentions,
                     use_cache=use_cache,
+                    token_mask=token_mask,
                 )
 
             hidden_states = layer_outputs[0]
             layer_aux_loss = layer_outputs[1]
             if layer_aux_loss is not None:
-                # Accumulate DYNMoE auxiliary losses from MoE layers (Eq. 8–10)
                 total_aux_loss = layer_aux_loss if total_aux_loss is None else total_aux_loss + layer_aux_loss
+
+            if use_cache and not cache_is_object:
+                present = layer_outputs[-1]
+                next_decoder_cache = next_decoder_cache + (present,)
+
+            if output_attentions:
+                all_self_attns += (layer_outputs[2] if use_cache else layer_outputs[2],)
 
         hidden_states = self.norm(hidden_states)
         if output_hidden_states:
             all_hidden_states += (hidden_states,)
 
         self._last_aux_loss = total_aux_loss
+        past_out = past_key_values if (use_cache and cache_is_object) else (next_decoder_cache if use_cache else None)
 
         if not return_dict:
-            return tuple(v for v in [hidden_states, past_key_values, all_hidden_states, all_self_attns] if v is not None)
-
+            return tuple(
+                v for v in [hidden_states, past_out, all_hidden_states, all_self_attns] if v is not None
+            )
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
+            past_key_values=past_out,
             hidden_states=all_hidden_states,
             attentions=all_self_attns,
         )
-        
-class DeepseekForCausalLM(DeepseekPreTrainedModel):
-    """
-    DeepSeek causal language model with DYNMoE-enhanced MoE layers.
 
-    The language-model loss is combined with the accumulated DYNMoE auxiliary
-    loss (`_last_aux_loss`) from `DeepseekModel` (Eq. 8–10).
-    """
+
+class DeepseekForCausalLM(DeepseekPreTrainedModel):
     _tied_weights_keys = ["lm_head.weight"]
 
     def __init__(self, config):
@@ -1417,12 +1208,23 @@ class DeepseekForCausalLM(DeepseekPreTrainedModel):
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
         )
-
         hidden_states = outputs[0]
-        logits = self.lm_head(hidden_states).float()
 
         loss = None
-        if labels is not None:
+        logits = None
+        chunked_training_loss = (
+            labels is not None
+            and self.training
+            and bool(getattr(self.config, "chunked_lm_loss", True))
+        )
+        if chunked_training_loss:
+            # Training loss is computed in token chunks so the full
+            # [B, L, vocab] logits tensor is never materialised.
+            loss = self._chunked_causal_lm_loss(hidden_states, labels)
+        else:
+            logits = self.lm_head(hidden_states).float()
+
+        if labels is not None and not chunked_training_loss:
             shift_logits = logits[..., :-1, :].contiguous()
             shift_labels = labels[..., 1:].contiguous()
             loss_fct = CrossEntropyLoss()
@@ -1430,15 +1232,14 @@ class DeepseekForCausalLM(DeepseekPreTrainedModel):
             shift_labels = shift_labels.view(-1).to(shift_logits.device)
             loss = loss_fct(shift_logits, shift_labels)
 
-            # Add auxiliary loss from MoE layers (DYNMoE Eq. 8–10)
+        if loss is not None:
             aux_loss = getattr(self.model, "_last_aux_loss", None)
             if aux_loss is not None:
-                loss = loss + aux_loss
+                loss = loss + aux_loss.to(loss.device)
 
         if not return_dict:
             output = (logits,) + outputs[1:]
             return (loss,) + output if loss is not None else output
-
         return CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
@@ -1447,36 +1248,61 @@ class DeepseekForCausalLM(DeepseekPreTrainedModel):
             attentions=outputs.attentions,
         )
 
+    def _chunked_causal_lm_loss(self, hidden_states, labels):
+        """Memory-bounded shifted cross-entropy over the LM head.
+
+        Processing one sequence row at a time keeps peak logits memory at
+        ``chunk * vocab`` instead of ``batch * seq_len * vocab``.
+        """
+        loss_fct = CrossEntropyLoss(reduction="sum", ignore_index=-100)
+        bsz, seq_len = labels.shape[0], labels.shape[1]
+        device = hidden_states.device
+        zero = hidden_states.sum() * 0.0
+        total_loss = zero
+        total_tokens = zero.detach().to(torch.float32)
+        chunk = max(1, int(getattr(self.config, "loss_chunk_size", 256)))
+        for row in range(bsz):
+            row_hidden = hidden_states[row]
+            row_labels = labels[row].reshape(seq_len).to(device)
+            for start in range(0, max(seq_len - 1, 0), chunk):
+                end = min(start + chunk, seq_len - 1)
+                if end <= start:
+                    break
+                logits_chunk = self.lm_head(row_hidden[start:end]).float()
+                targets = row_labels[start + 1 : end + 1]
+                total_loss = total_loss + loss_fct(logits_chunk, targets)
+                total_tokens = total_tokens + (targets != -100).sum().to(torch.float32)
+        return total_loss / total_tokens.to(total_loss.dtype).clamp_min(1.0)
+
     def prepare_inputs_for_generation(
-        self, input_ids, past_key_values=None, attention_mask=None, inputs_embeds=None, **kwargs
+        self,
+        input_ids,
+        past_key_values=None,
+        attention_mask=None,
+        inputs_embeds=None,
+        **kwargs,
     ):
         if past_key_values is not None:
-            if isinstance(past_key_values, Cache):
-                cache_length = past_key_values.get_seq_length()
-                past_length = past_key_values.seen_tokens
-                max_cache_length = past_key_values.get_max_length()
+            cache_length = _cache_seq_length(past_key_values, 0)
+            if isinstance(past_key_values, (tuple, list)):
+                try:
+                    past_length = past_key_values[0][0].shape[2]
+                except Exception:
+                    past_length = cache_length
             else:
-                cache_length = past_length = past_key_values[0][0].shape[2]
-                max_cache_length = None
+                past_length = cache_length
 
             if attention_mask is not None and attention_mask.shape[1] > input_ids.shape[1]:
-                input_ids = input_ids[:, -(attention_mask.shape[1] - past_length) :]
+                input_ids = input_ids[:, -(attention_mask.shape[1] - past_length):]
             elif past_length < input_ids.shape[1]:
                 input_ids = input_ids[:, past_length:]
-
-            if (
-                max_cache_length is not None
-                and attention_mask is not None
-                and cache_length + input_ids.shape[1] > max_cache_length
-            ):
-                attention_mask = attention_mask[:, -max_cache_length:]
 
         position_ids = kwargs.get("position_ids", None)
         if attention_mask is not None and position_ids is None:
             position_ids = attention_mask.long().cumsum(-1) - 1
             position_ids.masked_fill_(attention_mask == 0, 1)
-            if past_key_values:
-                position_ids = position_ids[:, -input_ids.shape[1] :]
+            if past_key_values is not None:
+                position_ids = position_ids[:, -input_ids.shape[1]:]
 
         if inputs_embeds is not None and past_key_values is None:
             model_inputs = {"inputs_embeds": inputs_embeds}
@@ -1495,6 +1321,10 @@ class DeepseekForCausalLM(DeepseekPreTrainedModel):
 
     @staticmethod
     def _reorder_cache(past_key_values, beam_idx):
+        if isinstance(past_key_values, Cache):
+            if hasattr(past_key_values, "reorder_cache"):
+                past_key_values.reorder_cache(beam_idx)
+            return past_key_values
         reordered_past = ()
         for layer_past in past_key_values:
             reordered_past += (
@@ -1503,31 +1333,12 @@ class DeepseekForCausalLM(DeepseekPreTrainedModel):
         return reordered_past
 
 
-@add_start_docstrings(
-    """
-    The Deepseek Model transformer with a sequence classification head on top (linear layer).
-    [`DeepseekForSequenceClassification`] uses the last token in order to do the classification, as other causal models
-    (e.g. GPT-2) do.
-    Since it does classification on the last token, it requires to know the position of the last token. If a
-    `pad_token_id` is defined in the configuration, it finds the last token that is not a padding token in each row. If
-    no `pad_token_id` is defined, it simply takes the last value in each row of the batch. Since it cannot guess the
-    padding tokens when `inputs_embeds` are passed instead of `input_ids`, it does the same (take the last value in
-    each row of the batch).
-    """,
-    Deepseek_START_DOCSTRING,
-)
 class DeepseekForSequenceClassification(DeepseekPreTrainedModel):
-    """
-    DeepSeek model with a sequence-classification head, using the DYNMoE-enabled
-    `DeepseekModel` backbone.
-    """
     def __init__(self, config):
         super().__init__(config)
         self.num_labels = config.num_labels
         self.model = DeepseekModel(config)
         self.score = nn.Linear(config.hidden_size, self.num_labels, bias=False)
-
-        # Initialize weights and apply final processing
         self.post_init()
 
     def get_input_embeddings(self):
@@ -1536,30 +1347,22 @@ class DeepseekForSequenceClassification(DeepseekPreTrainedModel):
     def set_input_embeddings(self, value):
         self.model.embed_tokens = value
 
-    @add_start_docstrings_to_model_forward(Deepseek_INPUTS_DOCSTRING)
     def forward(
         self,
-        input_ids: torch.LongTensor = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_values: Optional[List[torch.FloatTensor]] = None,
-        inputs_embeds: Optional[torch.FloatTensor] = None,
-        labels: Optional[torch.LongTensor] = None,
-        use_cache: Optional[bool] = None,
-        output_attentions: Optional[bool] = None,
-        output_hidden_states: Optional[bool] = None,
-        return_dict: Optional[bool] = None,
-    ) -> Union[Tuple, SequenceClassifierOutputWithPast]:
-        r"""
-        labels (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
-            Labels for computing the sequence classification/regression loss. Indices should be in `[0, transformers.,
-            config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), If
-            `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
-        """
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        past_key_values=None,
+        inputs_embeds=None,
+        labels=None,
+        use_cache=None,
+        output_attentions=None,
+        output_hidden_states=None,
+        return_dict=None,
+    ):
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-
         transformer_outputs = self.model(
-            input_ids,
+            input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             past_key_values=past_key_values,
@@ -1571,24 +1374,11 @@ class DeepseekForSequenceClassification(DeepseekPreTrainedModel):
         )
         hidden_states = transformer_outputs[0]
         logits = self.score(hidden_states)
-
-        if input_ids is not None:
-            batch_size = input_ids.shape[0]
+        batch_size = input_ids.shape[0] if input_ids is not None else inputs_embeds.shape[0]
+        if attention_mask is not None:
+            sequence_lengths = attention_mask.long().sum(dim=-1) - 1
         else:
-            batch_size = inputs_embeds.shape[0]
-
-        if self.config.pad_token_id is None and batch_size != 1:
-            raise ValueError("Cannot handle batch sizes > 1 if no padding token is defined.")
-        if self.config.pad_token_id is None:
-            sequence_lengths = -1
-        else:
-            if input_ids is not None:
-                sequence_lengths = (torch.eq(input_ids, self.config.pad_token_id).int().argmax(-1) - 1).to(
-                    logits.device
-                )
-            else:
-                sequence_lengths = -1
-
+            sequence_lengths = torch.full((batch_size,), hidden_states.shape[1] - 1, dtype=torch.long, device=logits.device)
         pooled_logits = logits[torch.arange(batch_size, device=logits.device), sequence_lengths]
 
         loss = None
@@ -1597,27 +1387,19 @@ class DeepseekForSequenceClassification(DeepseekPreTrainedModel):
             if self.config.problem_type is None:
                 if self.num_labels == 1:
                     self.config.problem_type = "regression"
-                elif self.num_labels > 1 and (labels.dtype == torch.long or labels.dtype == torch.int):
+                elif labels.dtype in (torch.long, torch.int):
                     self.config.problem_type = "single_label_classification"
                 else:
                     self.config.problem_type = "multi_label_classification"
-
             if self.config.problem_type == "regression":
-                loss_fct = MSELoss()
-                if self.num_labels == 1:
-                    loss = loss_fct(pooled_logits.squeeze(), labels.squeeze())
-                else:
-                    loss = loss_fct(pooled_logits, labels)
+                loss = MSELoss()(pooled_logits.squeeze(), labels.squeeze())
             elif self.config.problem_type == "single_label_classification":
-                loss_fct = CrossEntropyLoss()
-                loss = loss_fct(pooled_logits.view(-1, self.num_labels), labels.view(-1))
-            elif self.config.problem_type == "multi_label_classification":
-                loss_fct = BCEWithLogitsLoss()
-                loss = loss_fct(pooled_logits, labels)
+                loss = CrossEntropyLoss()(pooled_logits.view(-1, self.num_labels), labels.view(-1))
+            else:
+                loss = BCEWithLogitsLoss()(pooled_logits, labels)
         if not return_dict:
             output = (pooled_logits,) + transformer_outputs[1:]
             return ((loss,) + output) if loss is not None else output
-
         return SequenceClassifierOutputWithPast(
             loss=loss,
             logits=pooled_logits,
@@ -1625,3 +1407,137 @@ class DeepseekForSequenceClassification(DeepseekPreTrainedModel):
             hidden_states=transformer_outputs.hidden_states,
             attentions=transformer_outputs.attentions,
         )
+
+
+# ---------------------------------------------------------------------------
+# Empirical threshold calibration
+# ---------------------------------------------------------------------------
+@torch.no_grad()
+def calibrate_model_thresholds(
+    model: nn.Module,
+    batches: Sequence[Dict[str, torch.Tensor]],
+    target_k: float = 3.0,
+    device: Optional[Any] = None,
+    max_batches: int = 16,
+) -> Dict[str, Any]:
+    """Calibrate DYNMoE thresholds on real batches to target mean active k.
+
+    Thresholds are compared against ``sigmoid(gate_logits + expert_bias)``.
+    For each layer we choose a common probability threshold tau such that the
+    mean number of experts with ``p > tau`` is ``target_k``, then store
+    ``logit(tau)`` in the trainable threshold parameters.  After hard pruning
+    this should be called again because E_l changed.
+    """
+    model = model.module if hasattr(model, "module") else model
+    was_training = model.training
+    model.eval()
+
+    from ..training_utils.routing_metrics import get_moe_layers
+
+    moe_layers = get_moe_layers(model)
+    gates = [layer.gate for layer in moe_layers if isinstance(getattr(layer, "gate", None), FusedMoEGate)]
+    if not gates:
+        if was_training:
+            model.train()
+        return {"calibrated": False, "reason": "no DYNMoE gates", "layers": []}
+
+    collected: List[List[torch.Tensor]] = [[] for _ in gates]
+    handles = []
+
+    def make_hook(idx):
+        def hook(module, inputs, output):
+            try:
+                valid = output.valid_token_mask
+                p = output.probs[valid]
+                if p.numel() > 0:
+                    collected[idx].append(p.detach())
+            except Exception:
+                pass
+        return hook
+
+    for idx, gate in enumerate(gates):
+        handles.append(gate.register_forward_hook(make_hook(idx)))
+
+    backbone = getattr(model, "model", model)
+    try:
+        for batch_idx, batch in enumerate(batches):
+            if batch_idx >= int(max_batches):
+                break
+            kwargs = {}
+            for key in ("input_ids", "attention_mask", "position_ids"):
+                if key in batch and torch.is_tensor(batch[key]):
+                    kwargs[key] = batch[key].to(device or next(model.parameters()).device)
+            if "input_ids" not in kwargs and "inputs_embeds" not in kwargs:
+                continue
+            backbone(**kwargs, use_cache=False, return_dict=True)
+    finally:
+        for handle in handles:
+            handle.remove()
+        if was_training:
+            model.train()
+
+    stats = []
+    for idx, gate in enumerate(gates):
+        e_l = gate.num_experts
+        k_goal = max(float(gate.min_k), min(float(target_k), float(gate.max_k)))
+        if not collected[idx]:
+            stats.append({"layer_idx": idx, "E_l": e_l, "calibrated": False})
+            continue
+        probs = torch.cat(collected[idx], dim=0).float().cpu()   # [N, E]
+        # Bisection for a scalar probability threshold tau with mean active k = k_goal.
+        # Effective active count matches forward: zero-activation rows fall back
+        # to deterministic Top-1, and rows above the cap are truncated to max_k.
+        def _effective_k(tau_prob):
+            count = (probs > tau_prob).sum(dim=1)
+            count = count.clamp(min=1, max=int(gate.max_k))
+            return float(count.float().mean().item())
+
+        lo, hi = 0.0, 1.0
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            active = _effective_k(mid)
+            if active > k_goal:
+                lo = mid
+            else:
+                hi = mid
+        tau = float(0.5 * (lo + hi))
+        tau = min(max(tau, 1e-6), 1.0 - 1e-6)
+        raw = float(math.log(tau / (1.0 - tau)))
+        gate.thresholds.data.fill_(raw)
+        if distributed_info()[0]:
+            broadcast_tensor(gate.thresholds.data, src=0)
+        measured = _effective_k(tau)
+        stats.append(
+            {
+                "layer_idx": idx,
+                "E_l": e_l,
+                "calibrated": True,
+                "threshold_prob": tau,
+                "threshold_raw": raw,
+                "measured_k": measured,
+                "target_k": k_goal,
+                "num_tokens": int(probs.shape[0]),
+            }
+        )
+    return {"calibrated": True, "target_k": float(target_k), "layers": stats}
+
+
+__all__ = [
+    "DeepseekConfig",
+    "DeepseekModel",
+    "DeepseekForCausalLM",
+    "DeepseekForSequenceClassification",
+    "DeepseekPreTrainedModel",
+    "DeepseekDecoderLayer",
+    "DeepseekAttention",
+    "DeepseekSdpaAttention",
+    "DeepseekFlashAttention2",
+    "DeepseekMLP",
+    "DeepseekMoEFFN",
+    "OptimizedDeepSeekMoE",
+    "FusedMoEGate",
+    "TopKGate",
+    "GateOutput",
+    "calibrate_model_thresholds",
+    "AdaptiveExpertTuningCallback",
+]

@@ -1,12 +1,65 @@
-__all__ = ["config", "model", "adaptive_tuning"]
+"""DYNMoE Top-Any model package with hard-pruning support."""
 
-from .config import DeepseekConfig
-from .model import DeepseekForCausalLM 
-from .adaptive_tuning import AdaptiveExpertTuningCallback
 from .config import (
+    DeepseekConfig,
     AUDIT_STEPS,
+    PRUNE_WARMUP_STEPS,
     PRUNE_THRESHOLD,
+    PRUNE_USAGE_FRACTION,
+    PRUNE_EMA_DECAY,
+    PRUNE_HYSTERESIS,
+    PRUNE_MAX_FRACTION,
     MIN_ACTIVE_EXPERTS,
     BIAS_UPDATE_INTERVAL,
-    CLEAR_CACHE_EVERY
+    CLEAR_CACHE_EVERY,
+    MAX_ACTIVE_K,
 )
+from .model import (
+    DeepseekForCausalLM,
+    DeepseekModel,
+    DeepseekPreTrainedModel,
+    FusedMoEGate,
+    TopKGate,
+    GateOutput,
+    OptimizedDeepSeekMoE,
+    calibrate_model_thresholds,
+)
+from .adaptive_tuning import AdaptiveExpertTuningCallback
+from .threshold_stats import (
+    phi_inv,
+    architecture_threshold_seed,
+    architecture_threshold_report,
+    apply_architecture_thresholds,
+    empirical_logit_report,
+    report_trained_threshold_statistics,
+)
+
+__all__ = [
+    "DeepseekConfig",
+    "DeepseekForCausalLM",
+    "DeepseekModel",
+    "DeepseekPreTrainedModel",
+    "FusedMoEGate",
+    "TopKGate",
+    "GateOutput",
+    "OptimizedDeepSeekMoE",
+    "calibrate_model_thresholds",
+    "AdaptiveExpertTuningCallback",
+    "AUDIT_STEPS",
+    "PRUNE_WARMUP_STEPS",
+    "PRUNE_THRESHOLD",
+    "PRUNE_USAGE_FRACTION",
+    "PRUNE_EMA_DECAY",
+    "PRUNE_HYSTERESIS",
+    "PRUNE_MAX_FRACTION",
+    "MIN_ACTIVE_EXPERTS",
+    "BIAS_UPDATE_INTERVAL",
+    "CLEAR_CACHE_EVERY",
+    "MAX_ACTIVE_K",
+    "phi_inv",
+    "architecture_threshold_seed",
+    "architecture_threshold_report",
+    "apply_architecture_thresholds",
+    "empirical_logit_report",
+    "report_trained_threshold_statistics",
+]

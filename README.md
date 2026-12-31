@@ -10,10 +10,10 @@ We address these limitations by integrating DYNMoE's dynamic routing algorithm w
 
 ### Key Contributions
 
-- **Dynamic Routing Integration** – Replaced DeepSeekMoE's fixed Top‑K routing with DYNMoE's Top‑Any gating, enabling token‑level adaptive expert activation.
-- **Enhanced Auxiliary Loss** – Incorporated diversity and simplicity losses to promote expert orthogonality and stable routing.
-- **Adaptive Expert Tuning** – Implemented automatic expert pool resizing during training to match data complexity.
-- **Comprehensive Evaluation** – Evaluated on computational efficiency and model performance during training and fine tuning using the SlimPajama dataset, combined with benchmark evaluation for LLMs inference on MiniPile benchmark.
+- **Dynamic Routing Integration** – Replaced DeepSeekMoE's fixed Top‑K routing with DYNMoE's Top‑Any gating, enabling token‑level adaptive expert activation with per-expert learned thresholds calibrated empirically to mean active `k ≈ 2–4`.
+- **Load Balance** – Uses the all-expert load loss `L_load = E_l * sum_i f_i * P_i` (detached routing fractions, differentiable mean probabilities, padding masked) plus all-reduced loss-free bias updates targeting `K_l / E_l`.
+- **Stage-Boundary Hard Pruning** – The callback only audits routing and stores a pruning plan during training. Experts, gate rows, thresholds, bias and buffers are physically compacted once at a clean stage boundary, with per-layer `E_l` metadata saved separately; the next stage runs in a fresh process with a fresh DeepSpeed engine/optimizer/scheduler.
+- **Comprehensive Evaluation** – Unified per-layer MaxVio over surviving experts, active-parameter accounting from actual module shapes, prefill/decode split generation timing, process-tree PSS memory and cache fingerprinting. Evaluated on the SlimPajama dataset for training/fine-tuning and MiniPile for inference.
 
 ---
 
@@ -24,40 +24,58 @@ deepseekmoe_dynamic_routing_algorithms/
 ├── checkpoints/                          # Saved models (created during runs)
 ├── dataset/                              # SlimPajama & benchmark datasets (place during setup)
 │   └── Info.txt
-├── notebooks/                            # Jupyter notebooks for experiments
+├── notebook/                             # Jupyter notebooks for experiments
+│   ├── 00_baseline_assumption_analysis.ipynb  # Baseline over-activation / imbalance / redundancy analysis
 │   ├── 01_training_comparison.ipynb      # Training comparison of model architectures
 │   ├── 02_fine_tuning_comparison.ipynb   # Fine‑tuning from pre‑trained checkpoints comparison
 │   └── 03_evaluation_comparison.ipynb    # Evaluation and comparison of model architectures
 ├── source/
-│   ├── data_preprocessing/               # Dataset loading and preprocessing
+│   ├── assumption_analysis/              # Inference-only baseline assumption analysis (notebook 00)
+│   │   ├── data.py                       # Leakage-safe held-out domain-labelled datasets
+│   │   ├── gate_controls.py              # Temporary Top-r truncation + expert muting
+│   │   ├── metrics.py                    # Excess Ratio, Active MaxVio, Marginal Loss Utility
+│   │   └── runner.py                     # End-to-end analysis driver
+│   ├── data_preprocessing/               # Dataset loading and pre-tokenisation
 │   │   ├── config.py
-│   │   └── preprocessing.py
+│   │   ├── preprocessing.py
+│   │   └── statistical_sample.py
 │   ├── deepseek_baseline/                # Original DeepSeekMoE (fixed Top‑K)
 │   │   ├── config.py
 │   │   └── model.py
-│   ├── deepseek_dynamics_routing/        # Our integrated prototype
+│   ├── deepseek_dynamics_routing/        # DYNMoE Top-Any routing + hard pruning
 │   │   ├── adaptive_tuning.py
 │   │   ├── config.py
-│   │   └── model.py
+│   │   ├── model.py
+│   │   ├── moe_contract.py               # DYNMoE GateOutput, load loss, grouped dispatch
+│   │   ├── stage_utils.py                # DYNMoE compaction + threshold recalibration
+│   │   └── threshold_stats.py            # Architecture threshold seed + trained-checkpoint stats
 │   ├── evaluation/                       # Evaluation scripts
+│   │   ├── cache_utils.py                # Cache fingerprint sidecar
 │   │   ├── config.py
 │   │   ├── evaluation_runner.py
 │   │   ├── evaluation.py                 # Core evaluation logic
-│   │   └── model_loading.py              # Auto‑detect and load model from checkpoint
+│   │   ├── model_loading.py              # Metadata-first model loading
+│   │   └── routing_metrics.py            # Local routing-metric copy
 │   ├── fine_tuning_utils/                # Fine‑tuning utilities
 │   │   ├── config.py
 │   │   ├── fine_tuning_runner.py
-│   │   ├── model_loading.py              # Auto‑detect and load model from checkpoint
+│   │   ├── model_loading.py
 │   │   ├── monitoring.py
+│   │   ├── routing_metrics.py            # Local routing-metric copy
 │   │   ├── save_model.py
 │   │   └── summarization.py
 │   ├── training_utils/                   # Training utilities
 │   │   ├── config.py
 │   │   ├── monitoring.py
+│   │   ├── routing_metrics.py            # Unified MaxVio + active-parameter accounting
 │   │   ├── save_model.py
 │   │   ├── summarization.py
 │   │   └── training_runner.py
-│   └── memory_utils.py                   # GPU/CPU memory cleanup functions
+│   ├── baseline_compat.py                # External wrapper for untouched baseline
+│   ├── cache_compat.py                   # DynamicCache compatibility shims
+│   ├── checkpoint_metadata.py            # Separate checkpoint metadata + rank-0 save
+│   ├── memory_utils.py                   # Cleanup, PSS memory, fresh-process relaunch
+│   └── precision_utils.py                # A100 BF16 / T4 FP16+dynamic loss scaling
 ├── LICENSE
 ├── README.md
 ├── requirements.txt                      # Python dependencies
@@ -125,19 +143,28 @@ All experiments are organized as Jupyter notebooks in the `./deepseekmoe_dynamic
 
 **Notebook Details**
 
+**00_baseline_assumption_analysis.ipynb – Baseline Assumption Analysis**
+
+Runs inference-only counterfactual analysis on one frozen `deepseek_baseline` (Top-6) checkpoint to prove:
+1. **Excess Assignment Ratio** `(K - E[k*]) / K` from Top-r (r=1..K) truncation with 1% per-token NLL tolerance (Over-Activation).
+2. **Active MaxVio** (padding-masked per-layer, layer-averaged) (Expert Overload / Imbalance).
+3. **Marginal Loss Utility** ΔNLL of the most-used (layer, expert) pairs via leave-one-expert-muted inference (Redundant Expert Use).
+
+Leakage-safe data: SlimPajama **official validation** split (`DKYoon/SlimPajama-6B`, stratified by `meta.redpajama_set_name`) is the primary analysis set because the repository training/fine-tuning builders only use SlimPajama `train`; MiniPile **official test** split (reusing the repo's decontaminated `build_minipile` output or applying the same SlimPajama-hash decontamination) is the secondary cross-check. Never use train splits or MiniPile train/validation for this analysis.
+
 **01_training_comparison.ipynb – Pre‑training**
 
 Trains both models **from scratch** on the SlimPajama dataset. Both models are validated at the end of each epoch.
 
-- **DeepSeekMoE Baseline**: DeepSeekMoE with fixed Top‑K (K=2).
-- **Prototype**: Our integrated DeepSeekMoE with DYNMoE routing. It matches standard transformer hyperparameters with 2 shared experts and an initial pool of 8 routed experts per layer. Routing thresholds are initialized to **-5.95**, dynamically activating between 1 and 6 routed experts with periodic adaptive tuning and an inference fallback safeguard. Our initial configurations of the model architecture were optimized for the SlimPajama dataset.
+- **DeepSeekMoE Baseline**: DeepSeekMoE with fixed differentiable Top-6 routing.
+- **Prototype**: Our integrated DeepSeekMoE with DYNMoE routing. Both models share the same size architecture. Thresholds start at 0.0 and are calibrated empirically on real batches to a target mean active k of about 3 (range 2-4), they are recalibrated after hard pruning. During training, audits only record a pruning plan, physical compaction happens once at the clean stage boundary, producing a compacted checkpoint with per-layer surviving counts stored in metadata. The next stage is launched in a fresh process with a fresh DeepSpeed engine/optimizer/scheduler. An inference fallback deterministically activates Top-1 when no expert crosses its threshold.
 
 **Configuration & Data Preprocessing:**
 
 The notebook is organized into three configuration cells:
 
 1. **Training Configurations** – Centralized hyperparameters for training (`MAX_SEQ_LEN`, `LEARNING_RATE`, `PER_DEVICE_BATCH`, etc.) and DeepSpeed (`ds_config`), which is saved to `ds_config.json` so the training runner can load it.
-2. **Data Preprocessing** – A dedicated cell calls `run_preprocessing(...)` to build the SlimPajama **training**, **fine-tuning**, and **validation** splits. The dataset is tokenized using the DeepSeekMoE tokenizer (BPE) and truncated to `MAX_SEQ_LEN`. Runtime parameters are passed directly from the notebook:
+2. **Data Preprocessing** – A dedicated cell calls `run_preprocessing(...)` to build the SlimPajama **training**, **fine-tuning**, and **validation** splits. The dataset is tokenized using the original DeepSeekMoE tokenizer and truncated to `MAX_SEQ_LEN`. `preprocessing.py` fixes the original tokenizer's `pad_token_id == eos_token_id` bug by adding a distinct pad token so `DataCollatorForLanguageModeling` never masks real EOS labels; both baseline and DYNMoE use this same tokenizer. Runtime parameters are passed directly from the notebook:
 
 ```python
 run_preprocessing(
@@ -150,7 +177,7 @@ run_preprocessing(
 )
 ```
 
-3. **Model-Specific Configs** – Passed directly into `run_training(...)`, including `n_shared_experts`, `aux_loss_alpha`, `threshold_init`, `audit_steps`, and other DYNMoE-specific hyperparameters.
+3. **Model-Specific Configs** – Passed directly into `run_training(...)`, including `n_shared_experts`, `aux_loss_alpha`, `max_active_k`, `threshold_target_k`, `calibration_batches`, `prune_warmup_steps`, `prune_usage_fraction`, `prune_ema_decay`, `prune_hysteresis`, `prune_max_fraction`, `audit_steps`, and other DYNMoE-specific hyperparameters. Thresholds are calibrated empirically, not hard-coded.
 
 **Smart Rebuild:** The preprocessing step tracks the parameters used in `dataset/_preprocessing_meta.json`. If you change `SAMPLE_RATIO` or `MAX_SEQ_LEN` and re-run the cell, the old datasets are automatically deleted and rebuilt. Set `force_rebuild=True` to force a rebuild regardless.
 
@@ -196,11 +223,13 @@ run_preprocessing(
 
 While default values are still stored in the `config.py` files under each model architecture and utility folder, the Jupyter Notebooks are now designed for seamless experimentation. You can override training hyperparameters, model configurations, dataset parameters (via `run_preprocessing`), and DeepSpeed settings directly within the notebook cells without editing the source code. The preprocessing system also automatically rebuilds datasets when you change sample ratios or sequence lengths, ensuring training and evaluation always use data matching your current experiment.
 
-**Memory Management**
+**Memory Management and Stage Boundaries**
 
-The repository provides a dedicated `source/memory_utils.py` module to clean up GPU and CPU memory between experiments. The `cleanup_trainer(trainer)` function deletes the model and trainer objects, clears CUDA caches, and destroys the distributed process group. The `clear_cached_data()` function releases the global dataset cache. All training and fine‑tuning runners automatically call these cleanup functions after each run, making it safe to run multiple experiments sequentially without restarting the kernel.
+The repository provides `source/memory_utils.py` for cleanup. At the end of a stage, the runner compacts the model (if a pruning plan exists), recalibrates thresholds, saves the compacted checkpoint and separate `compaction_metadata.json` on rank 0 with a distributed barrier, then clears callback/model/engine references on every rank, calls `gc.collect()` and one `torch.cuda.empty_cache()`. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` is set before CUDA initialisation when available. No periodic `empty_cache()` is called during training.
 
-However, to ensure fair results of each model comparison and avoid errors, restarting the kernel after each model is required.
+To launch the next stage in a fresh process with a fresh DeepSpeed engine/optimizer/scheduler, set `RELAUNCH_COMMAND` or `DEEPSEEK_NEXT_STAGE_COMMAND` (for example the fine-tuning notebook/script command) before calling `run_training(...)`; `memory_utils.relaunch_process()` execs that command after cleanup and clears the env vars to prevent recursion. Alternatively, run the training and fine-tuning notebooks in separate kernel sessions.
+
+However, to ensure fair results of each model comparison and avoid errors, restarting the kernel after each model is still recommended.
 
 **Important Note**
 

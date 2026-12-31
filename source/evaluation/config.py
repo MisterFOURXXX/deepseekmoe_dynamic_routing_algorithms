@@ -1,11 +1,9 @@
 import os
-from ..fine_tuning_utils import (
-    OUTPUT_FT_BASELINE,
-    OUTPUT_FT_DYNMOE_ROUTING,
-)
+
+from ..fine_tuning_utils.config import OUTPUT_FT_BASELINE, OUTPUT_FT_DYNMOE_ROUTING
 from ..data_preprocessing import DATASET_ROOT
 
-MAX_SEQ_LEN   = 384
+MAX_SEQ_LEN = 512
 MINIPILE_PATH = os.path.join(DATASET_ROOT, "minipile")
 
 EVAL_PARAMS = {
@@ -20,11 +18,12 @@ EVAL_PARAMS = {
     "report_bpb":         True,
     "paper_flops_tokens": (2048, 4096),
 
-    # Optional autoregressive hardware micro-benchmark (off by default). Plain greedy decoding, matching the DeepSeekMoE paper's decode-based tasks.
+    # Optional autoregressive hardware micro-benchmark (off by default).
+    # Plain greedy decoding, matching the paper's decode-based tasks.
     "enable_generation_benchmark": False,
     "gen_benchmark_samples":       64,
     "gen_prefix_len":              128,
-    "gen_max_new_tokens":          512,
+    "gen_max_new_tokens":          128,
     "gen_min_new_tokens":          1,
     "gen_warmup_batches":          1,
     "repetition_penalty":          1.0,
@@ -33,5 +32,5 @@ EVAL_PARAMS = {
     "do_sample":                   False,
 }
 
-FINAL_FT_BASELINE       = os.path.join(OUTPUT_FT_BASELINE,       "final")
+FINAL_FT_BASELINE = os.path.join(OUTPUT_FT_BASELINE, "final")
 FINAL_FT_DYNMOE_ROUTING = os.path.join(OUTPUT_FT_DYNMOE_ROUTING, "final")

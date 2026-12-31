@@ -1,3 +1,30 @@
+"""Data-driven 1D proportional stratified sampling for SlimPajama.
+
+The stratification weights are **measured from the corpus that is actually
+downloaded** instead of being hard-coded: :func:`domain_shares_from_counts`
+turns the per-domain document counts of the loaded dataset into normalised row
+proportions, and :func:`get_stratified_sizes` uses those proportions both as the
+Cochran minority share and as the allocation weights.
+
+``PAPER_DOMAIN_SHARES`` still carries the published SlimPajama Table-4 shares.
+It is a reference / fallback only, because Table 4 counts *tokens* whereas the
+counts used here are *documents*: a Book document is ~140k tokens and a C4
+document ~1k, so the two sets of proportions are very different.
+
+Mixture note: proportional document allocation gives every document the same
+inclusion probability (``n / N``), so the result is a simple random sample of
+the corpus in distribution and its token / byte mixture is unbiased.  That is
+why ``measured`` document shares are the correct weights even though Table 4
+reports token shares; the two only differ because document lengths differ by
+domain.
+
+Sample size note: ``get_stratified_sizes`` reports both the infinite-population
+Cochran size ``n0`` and the finite-population size ``n0 / (1 + (n0 - 1) / N)``,
+and uses the latter by default.  Rows are drawn without replacement from a
+finite corpus, so the correction is what actually delivers the requested
+relative margin; ``use_finite_correction=False`` reproduces the published
+infinite-population figures.
+"""
 import math
 from collections import Counter
 from fractions import Fraction
@@ -446,3 +473,6 @@ def _population_from_metadata(default=DEFAULT_POPULATION):
     except Exception as exc:
         print(f"Warning: dataset size unavailable ({exc}); using {default:,}.")
     return default
+
+
+

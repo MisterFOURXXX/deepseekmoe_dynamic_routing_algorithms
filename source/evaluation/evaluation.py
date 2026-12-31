@@ -1,6 +1,32 @@
+"""MiniPile evaluation with fixed memory, routing and generation accounting.
+
+Fixes relative to the original evaluation:
+* no ``CUDA_VISIBLE_DEVICES`` override; dtype follows the A100-BF16 / T4-FP16
+  rule and is reported;
+* the backbone is called without ``labels`` and shifted cross-entropy is
+  computed in chunks, so no ``[B, L, V]`` logits tensor or ``.contiguous()``
+  copy is materialised;
+* ``max_seq_len`` is applied to every evaluation batch through the original
+  DeepSeekMoE tokenizer (with distinct pad token) and standard
+  ``DataCollatorForLanguageModeling``;
+* padding masks come from ``attention_mask == 0``;
+* routing counts use the strict ``GateOutput`` contract (never ``probs > 1e-8``)
+  and are accumulated on the GPU per surviving layer ``E_l``;
+* MaxVio uses the single unified definition from :mod:`routing_metrics`;
+* active parameters use the shared exact per-layer formula from
+  :mod:`routing_metrics`;
+* FLOPs are analytical (no ``FlopCounterMode`` on custom grouped GEMMs);
+* CPU memory is process-tree PSS; GPU memory is per-rank CUDA allocator
+  statistics; resource snapshots and BPB decoding happen outside the timer;
+* generation separates prefill from decode and labels end-to-end TPS
+  accurately;
+* cached JSON results carry a code+checkpoint fingerprint
+  (:mod:`evaluation.cache_utils`).
+"""
+from __future__ import annotations
+
 import math
 import os
-import subprocess
 import threading
 import time
 import warnings
@@ -9,15 +35,36 @@ import numpy as np
 import pandas as pd
 import psutil
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
-from torch.utils.flop_counter import FlopCounterMode
 from transformers import DataCollatorForLanguageModeling
+from transformers.cache_utils import DynamicCache
+
+from ..data_preprocessing.preprocessing import ensure_distinct_pad_token
+from ..memory_utils import process_tree_pss_gb as _process_tree_pss_gb
+from .routing_metrics import (
+    active_parameter_summary,
+    analytical_forward_flops,
+    counts_from_gate_output,
+    format_float_list,
+    format_int_list,
+    get_moe_layers,
+    layer_n_experts,
+    max_vio_from_counts,
+    max_vio_tensor,
+    mean_max_vio,
+    paper_flops_per_sequence,
+    per_layer_max_vio,
+)
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", message=".*seen_tokens.*")
 
 
+# ---------------------------------------------------------------------------
+# Resource sampling (PSS + active-rank CUDA memory)
+# ---------------------------------------------------------------------------
 def _resolve_device_index(device):
     if not torch.cuda.is_available():
         return None
@@ -30,24 +77,22 @@ def _resolve_device_index(device):
     return int(dev.index) if dev.index is not None else int(torch.cuda.current_device())
 
 
-class _GpuDeviceSampler:
-    """Sample utilisation and used memory for the active CUDA device only."""
+class _ActiveGpuUtilSampler:
+    """Sample GPU utilisation for the active CUDA rank (NVML preferred)."""
 
     def __init__(self, device="cuda"):
-        self.device = device
         self.device_index = _resolve_device_index(device)
         self._nvml = None
         self._handle = None
-        self._mode = "none"
         self._lock = threading.RLock()
         self._init_backend()
 
     def _init_backend(self):
         if self.device_index is None:
-            self._mode = "none"
             return
         try:
             import pynvml as nvml
+
             nvml.nvmlInit()
             handle = None
             try:
@@ -71,112 +116,71 @@ class _GpuDeviceSampler:
                 handle = nvml.nvmlDeviceGetHandleByIndex(self.device_index)
             self._nvml = nvml
             self._handle = handle
-            self._mode = "nvml"
         except Exception:
-            self._mode = "torch"
+            self._nvml = None
+            self._handle = None
 
-    def _sample_torch_fallback(self):
+    def sample_util(self):
         if self.device_index is None:
-            return 0.0, 0.0
-        mem_gb = 0.0
-        util = 0.0
-        try:
-            free_bytes, total_bytes = torch.cuda.mem_get_info(self.device_index)
-            mem_gb = max(0.0, (float(total_bytes) - float(free_bytes))) / (1024.0 ** 3)
-        except Exception:
-            pass
-        try:
-            util_fn = getattr(torch.cuda, "utilization", None)
-            if util_fn is not None:
-                util = float(util_fn(self.device_index))
-        except Exception:
-            pass
-        return util, mem_gb
-
-    def sample(self):
-        if self.device_index is None:
-            return 0.0, 0.0
+            return 0.0
         with self._lock:
-            if self._mode == "nvml":
+            if self._nvml is not None and self._handle is not None:
                 try:
-                    util = float(self._nvml.nvmlDeviceGetUtilizationRates(self._handle).gpu)
-                    mem = float(self._nvml.nvmlDeviceGetMemoryInfo(self._handle).used) / (1024.0 ** 3)
-                    return util, mem
+                    return float(self._nvml.nvmlDeviceGetUtilizationRates(self._handle).gpu)
                 except Exception:
-                    self._mode = "torch"
-            if self._mode == "torch":
-                return self._sample_torch_fallback()
-            return 0.0, 0.0
+                    pass
+            try:
+                util_fn = getattr(torch.cuda, "utilization", None)
+                if util_fn is not None:
+                    return float(util_fn(self.device_index))
+            except Exception:
+                pass
+            return 0.0
 
 
-def _process_tree_memory_gb():
-    """PSS of the current Python process tree (fallback USS/RSS)."""
+def _cuda_allocated_gb(device_index):
+    if device_index is None:
+        return 0.0
     try:
-        root = psutil.Process(os.getpid())
+        return float(torch.cuda.memory_allocated(device_index)) / (1024.0 ** 3)
     except Exception:
         return 0.0
 
-    def _read(proc):
-        try:
-            info = proc.memory_full_info()
-            if hasattr(info, "pss"):
-                return int(info.pss)
-            if hasattr(info, "uss"):
-                return int(info.uss)
-            return int(info.rss)
-        except Exception:
-            try:
-                return int(proc.memory_info().rss)
-            except Exception:
-                return 0
 
-    total_bytes = _read(root)
-    try:
-        children = root.children(recursive=True)
-    except Exception:
-        children = []
-    for child in children:
-        total_bytes += _read(child)
-    return total_bytes / (1024.0 ** 3)
+_GPU_SAMPLERS = {}
 
 
-_DEFAULT_GPU_SAMPLERS = {}
-
-
-def _get_gpu_sampler(device="cuda", gpu_sampler=None):
-    if gpu_sampler is not None:
-        return gpu_sampler
+def _get_gpu_sampler(device="cuda"):
     key = str(device)
-    if key not in _DEFAULT_GPU_SAMPLERS:
-        _DEFAULT_GPU_SAMPLERS[key] = _GpuDeviceSampler(device)
-    return _DEFAULT_GPU_SAMPLERS[key]
+    if key not in _GPU_SAMPLERS:
+        _GPU_SAMPLERS[key] = _ActiveGpuUtilSampler(device)
+    return _GPU_SAMPLERS[key]
 
 
 def take_resource_snapshot(resources, device="cuda", gpu_sampler=None):
-    """Append process-tree CPU / active-device GPU / PSS memory for one batch."""
+    """Append CPU%, active-rank CUDA memory, GPU util and process-tree PSS."""
     cpu_pct = psutil.cpu_percent(interval=None)
-    sys_mem = _process_tree_memory_gb()
-    sampler = _get_gpu_sampler(device=device, gpu_sampler=gpu_sampler)
-    gpu_util, gpu_mem = sampler.sample()
-    resources.append({
-        "cpu": float(cpu_pct),
-        "gpu": float(gpu_util),
-        "gmem": float(gpu_mem),
-        "smem": float(sys_mem),
-    })
+    sys_mem = _process_tree_pss_gb()
+    sampler = gpu_sampler if gpu_sampler is not None else _get_gpu_sampler(device)
+    gpu_util = sampler.sample_util()
+    gpu_mem = _cuda_allocated_gb(sampler.device_index)
+    resources.append(
+        {
+            "cpu": float(cpu_pct),
+            "gpu": float(gpu_util),
+            "gmem": float(gpu_mem),
+            "smem": float(sys_mem),
+        }
+    )
 
 
-def _process_rss_gb():
-    return _process_tree_memory_gb()
-
-
-def _count_target_utf8_bytes(tokenizer, shift_labels):
-    if tokenizer is None:
+def _count_targets_utf8_bytes(tokenizer, target_rows):
+    """UTF-8 bytes covered by predicted tokens; run outside the timed loop."""
+    if tokenizer is None or not target_rows:
         return 0
-
     total_bytes = 0
-    for ids in shift_labels.detach().cpu().tolist():
-        ids = [int(token) for token in ids if int(token) != -100]
+    for row in target_rows:
+        ids = [int(token) for token in row if int(token) != -100]
         if not ids:
             continue
         text = tokenizer.decode(
@@ -186,42 +190,108 @@ def _count_target_utf8_bytes(tokenizer, shift_labels):
     return total_bytes
 
 
-def _estimate_activated_params(config, total_params, avg_activated, num_moe_layers):
-    n_routed = (
-        getattr(config, "n_routed_experts", None)
-        or getattr(config, "num_experts", None)
-    )
-    moe_inter = getattr(config, "moe_intermediate_size", None)
-    hidden = getattr(config, "hidden_size", None) or getattr(config, "n_embd", None)
+# ---------------------------------------------------------------------------
+# Chunked shifted cross-entropy (no full-vocabulary logits)
+# ---------------------------------------------------------------------------
+def _chunked_shifted_loss(lm_head, hidden, labels, chunk_size=256):
+    """Return ``(loss_sum, token_count)`` tensors without B*L*V logits."""
+    device = hidden.device
+    total_loss = torch.zeros((), dtype=torch.float64, device=device)
+    total_tokens = torch.zeros((), dtype=torch.float64, device=device)
+    loss_fct = torch.nn.CrossEntropyLoss(reduction="sum", ignore_index=-100)
+    seq_len = labels.shape[1]
+    if seq_len < 2:
+        return total_loss, total_tokens
+    for row in range(labels.shape[0]):
+        row_hidden = hidden[row]
+        row_labels = labels[row]
+        for start in range(0, seq_len - 1, int(chunk_size)):
+            end = min(start + int(chunk_size), seq_len - 1)
+            if end <= start:
+                break
+            logits = lm_head(row_hidden[start:end]).float()
+            targets = row_labels[start + 1 : end + 1]
+            total_loss = total_loss + loss_fct(logits, targets).to(torch.float64)
+            total_tokens = total_tokens + (targets != -100).sum().to(torch.float64)
+    return total_loss, total_tokens
 
-    if not (n_routed and moe_inter and hidden and total_params):
-        return None
 
-    layers = int(num_moe_layers) if num_moe_layers else (
-        getattr(config, "num_hidden_layers", None)
-        or getattr(config, "n_layer", 0)
-    )
-    if not layers:
-        return None
-
-    expert_params = 3 * int(moe_inter) * int(hidden)
-    inactive = max(0.0, float(n_routed) - float(avg_activated))
-    inactive *= expert_params * int(layers)
-    return max(0, int(total_params - inactive))
+# ---------------------------------------------------------------------------
+# Generation benchmark (prefill / decode split)
+# ---------------------------------------------------------------------------
+def _sample_next_token(logits, do_sample=False, temperature=0.0):
+    if do_sample:
+        temp = max(float(temperature), 1e-5)
+        probs = torch.softmax(logits.float() / temp, dim=-1)
+        return torch.multinomial(probs, num_samples=1).squeeze(-1)
+    return logits.argmax(dim=-1)
 
 
-def _paper_flops(config, activated_params, seq_len):
-    n_layers = (
-        getattr(config, "num_hidden_layers", None)
-        or getattr(config, "n_layer", 0)
-    )
-    hidden = getattr(config, "hidden_size", None) or getattr(config, "n_embd", 0)
-    vocab = getattr(config, "vocab_size", 0) or 0
+def _prefill_and_generate_greedy(
+    model, batch, device, max_new_tokens, min_new_tokens, do_sample, temperature
+):
+    """Manual left-padded greedy/sampling loop with an explicit KV cache.
 
-    attention = 4 * int(n_layers) * int(hidden) * int(seq_len)
-    lm_head = 2 * int(vocab) * int(hidden)
-    per_token = 6.0 * float(activated_params) + attention + lm_head
-    return per_token * int(seq_len)
+    Returns ``(total_new_tokens, prefill_tokens, prefill_time, decode_time)``.
+    """
+    input_ids = batch["input_ids"].to(device)
+    attention_mask = batch["attention_mask"].to(device)
+    bsz = input_ids.shape[0]
+    use_cuda = torch.cuda.is_available() and str(device).startswith("cuda")
+
+    def _sync():
+        if use_cuda:
+            torch.cuda.synchronize(torch.device(device))
+
+    backbone = model.model if hasattr(model, "model") else model
+    lm_head = model.lm_head if hasattr(model, "lm_head") else None
+
+    def _last_logits(ids, mask, position_ids, cache):
+        out = backbone(
+            input_ids=ids,
+            attention_mask=mask,
+            position_ids=position_ids,
+            past_key_values=cache,
+            use_cache=True,
+            return_dict=True,
+        )
+        hidden = out.last_hidden_state
+        hidden = hidden[:, -1:, :] if hidden.dim() == 3 else hidden
+        if lm_head is not None:
+            return lm_head(hidden).float()[:, -1, :]
+        return out.logits[:, -1, :].float()
+
+    # Prefill: correct positions for left padding come from attention_mask.
+    _sync()
+    prefill_start = time.perf_counter()
+    cache = DynamicCache()
+    pos = attention_mask.long().cumsum(-1) - 1
+    pos.masked_fill_(attention_mask == 0, 1)
+    logits = _last_logits(input_ids, attention_mask, pos, cache)
+    next_token = _sample_next_token(logits, do_sample, temperature)
+    _sync()
+    prefill_time = time.perf_counter() - prefill_start
+
+    prefill_tokens = int(attention_mask.sum().item())
+    total_new_tokens = bsz
+
+    # Fixed-length decode benchmark: no EOS check or .item() host sync inside
+    # the timed decode loop.  This measures decode throughput cleanly.
+    decode_start = time.perf_counter()
+    cur_mask = attention_mask
+    for _ in range(1, max_new_tokens):
+        cur_mask = torch.cat(
+            [cur_mask, torch.ones((bsz, 1), dtype=cur_mask.dtype, device=device)], dim=1
+        )
+        pos = cur_mask.long().cumsum(-1) - 1
+        pos.masked_fill_(cur_mask == 0, 1)
+        pos = pos[:, -1:]
+        logits = _last_logits(next_token[:, None], cur_mask, pos, cache)
+        next_token = _sample_next_token(logits, do_sample, temperature)
+        total_new_tokens += bsz
+    _sync()
+    decode_time = time.perf_counter() - decode_start
+    return total_new_tokens, prefill_tokens, prefill_time, decode_time
 
 
 def _run_generation_benchmark(
@@ -240,10 +310,13 @@ def _run_generation_benchmark(
     do_sample=False,
     warmup_batches=1,
 ):
+    """Optional generation micro-benchmark with separate prefill/decode timing."""
     zero = {
         "gen_samples": 0, "gen_prefix_len": int(prefix_len),
         "gen_new_tokens": int(max_new_tokens), "gen_generated_tokens": 0,
-        "gen_time_s": 0.0, "decode_tps": 0.0, "latency_ms_per_token": 0.0,
+        "gen_time_s": 0.0, "prefill_time_s": 0.0, "decode_time_s": 0.0,
+        "prefill_tps": 0.0, "decode_tps": 0.0, "end_to_end_tps": 0.0,
+        "latency_ms_per_token": 0.0,
         "peak_gpu_mem_gb": 0.0, "peak_sys_mem_gb": 0.0,
     }
     if dataset is None or len(dataset) == 0:
@@ -266,16 +339,11 @@ def _run_generation_benchmark(
     def _collate_prefix(batch):
         sequences = []
         for example in batch:
-            ids = torch.tensor(
-                example["input_ids"][:prefix_len], dtype=torch.long
-            )
+            ids = torch.tensor(example["input_ids"][:prefix_len], dtype=torch.long)
             if ids.numel() == 0:
                 ids = torch.tensor([pad_id], dtype=torch.long)
             sequences.append(ids)
-
-        input_ids = torch.full(
-            (len(sequences), prefix_len), pad_id, dtype=torch.long
-        )
+        input_ids = torch.full((len(sequences), prefix_len), pad_id, dtype=torch.long)
         attention_mask = torch.zeros_like(input_ids)
         for row, ids in enumerate(sequences):
             input_ids[row, -ids.numel():] = ids
@@ -290,21 +358,7 @@ def _run_generation_benchmark(
         collate_fn=_collate_prefix,
     )
 
-    gen_kwargs = {
-        "max_new_tokens": max_new_tokens,
-        "min_new_tokens": min_new_tokens,
-        "do_sample": bool(do_sample),
-        "num_beams": int(num_beams),
-        "use_cache": True,
-        "pad_token_id": pad_id,
-    }
-    if do_sample:
-        gen_kwargs["temperature"] = float(temperature)
-    if float(repetition_penalty) != 1.0:
-        gen_kwargs["repetition_penalty"] = float(repetition_penalty)
-    if tokenizer.eos_token_id is not None:
-        gen_kwargs["eos_token_id"] = tokenizer.eos_token_id
-
+    model.eval()
     model.config.use_cache = True
     if getattr(model, "generation_config", None) is not None:
         model.generation_config.use_cache = True
@@ -314,13 +368,13 @@ def _run_generation_benchmark(
                 and tokenizer.eos_token_id is not None):
             model.generation_config.eos_token_id = tokenizer.eos_token_id
 
-    model.eval()
     use_cuda = torch.cuda.is_available() and str(device).startswith("cuda")
     cuda_device = torch.device(device) if use_cuda else None
-    gpu_sampler = _get_gpu_sampler(device=device)
-
+    device_index = _resolve_device_index(device)
+    gpu_sampler = _get_gpu_sampler(device)
     psutil.cpu_percent(interval=None)
 
+    # Warm-up.
     warmup_n = max(0, min(int(warmup_batches), len(loader)))
     if warmup_n:
         warmup_iter = iter(loader)
@@ -328,85 +382,148 @@ def _run_generation_benchmark(
             batch = next(warmup_iter)
             batch = {key: value.to(device) for key, value in batch.items()}
             with torch.no_grad():
-                model.generate(**batch, **gen_kwargs)
+                _prefill_and_generate_greedy(
+                    model, batch, device,
+                    max_new_tokens=min(2, max_new_tokens),
+                    min_new_tokens=min(min_new_tokens, min(2, max_new_tokens)),
+                    do_sample=False, temperature=0.0,
+                )
         if use_cuda:
             torch.cuda.synchronize(cuda_device)
 
-    peak_sys_mem_gb = _process_tree_memory_gb()
-    peak_gpu_mem_gb = 0.0
-    _, gpu_mem = gpu_sampler.sample()
-    peak_gpu_mem_gb = max(peak_gpu_mem_gb, float(gpu_mem))
-
+    peak_sys_mem_gb = _process_tree_pss_gb()
     if use_cuda:
         torch.cuda.synchronize(cuda_device)
         torch.cuda.reset_peak_memory_stats(cuda_device)
 
+    manual_split = (
+        int(num_beams) == 1 and float(repetition_penalty) == 1.0
+    )
     total_new_tokens = 0
+    prefill_tokens = 0
+    prefill_generated_tokens = 0
+    prefill_time = 0.0
+    decode_time = 0.0
     gen_start = time.perf_counter()
 
     for batch in loader:
         batch = {key: value.to(device) for key, value in batch.items()}
-        prompt_len = batch["input_ids"].shape[1]
         with torch.no_grad():
-            generated = model.generate(**batch, **gen_kwargs)
-        total_new_tokens += (
-            (generated.shape[1] - prompt_len) * generated.shape[0]
-        )
-        peak_sys_mem_gb = max(peak_sys_mem_gb, _process_tree_memory_gb())
-        _, gpu_mem = gpu_sampler.sample()
-        peak_gpu_mem_gb = max(peak_gpu_mem_gb, float(gpu_mem))
-        del generated
+            if manual_split:
+                toks, pref_toks, pref_t, dec_t = _prefill_and_generate_greedy(
+                    model, batch, device,
+                    max_new_tokens=max_new_tokens,
+                    min_new_tokens=min_new_tokens,
+                    do_sample=do_sample,
+                    temperature=temperature,
+                )
+                total_new_tokens += toks
+                prefill_generated_tokens += int(batch["input_ids"].shape[0])
+                prefill_tokens += pref_toks
+                prefill_time += pref_t
+                decode_time += dec_t
+            else:
+                gen_kwargs = {
+                    "max_new_tokens": max_new_tokens,
+                    "min_new_tokens": min_new_tokens,
+                    "do_sample": bool(do_sample),
+                    "num_beams": int(num_beams),
+                    "use_cache": True,
+                    "pad_token_id": pad_id,
+                }
+                if do_sample:
+                    gen_kwargs["temperature"] = float(temperature)
+                if float(repetition_penalty) != 1.0:
+                    gen_kwargs["repetition_penalty"] = float(repetition_penalty)
+                if tokenizer.eos_token_id is not None:
+                    gen_kwargs["eos_token_id"] = tokenizer.eos_token_id
+                prompt_len = batch["input_ids"].shape[1]
+                generated = model.generate(**batch, **gen_kwargs)
+                new_toks = int((generated.shape[1] - prompt_len) * generated.shape[0])
+                total_new_tokens += new_toks
+                prefill_tokens += int(batch["attention_mask"].sum().item())
+                del generated
+        # Resource sampling is deliberately outside the timed region.
+        peak_sys_mem_gb = max(peak_sys_mem_gb, _process_tree_pss_gb())
+        del batch
 
     if use_cuda:
         torch.cuda.synchronize(cuda_device)
-    gen_time = time.perf_counter() - gen_start
+    end_to_end_time = time.perf_counter() - gen_start
+    if not manual_split:
+        # No split available for beam search / repetition penalty.
+        decode_time = end_to_end_time
+    peak_sys_mem_gb = max(peak_sys_mem_gb, _process_tree_pss_gb())
 
+    peak_gpu_mem_gb = 0.0
     if use_cuda:
-        torch_peak = torch.cuda.max_memory_allocated(cuda_device) / (1024 ** 3)
-        peak_gpu_mem_gb = max(peak_gpu_mem_gb, float(torch_peak))
-    peak_sys_mem_gb = max(peak_sys_mem_gb, _process_tree_memory_gb())
+        peak_gpu_mem_gb = torch.cuda.max_memory_allocated(cuda_device) / (1024 ** 3)
+    peak_gpu_mem_gb = max(peak_gpu_mem_gb, _cuda_allocated_gb(device_index))
 
-    decode_tps = total_new_tokens / gen_time if gen_time > 0 else 0.0
-    latency_ms_per_token = (
-        gen_time * 1000.0 / total_new_tokens if total_new_tokens > 0 else 0.0
+    total_time = prefill_time + decode_time if manual_split else end_to_end_time
+    decode_new_tokens = (
+        max(0, total_new_tokens - prefill_generated_tokens) if manual_split else 0
     )
+    end_to_end_tps = total_new_tokens / total_time if total_time > 0 else 0.0
+    prefill_tps = prefill_tokens / prefill_time if prefill_time > 0 else 0.0
+    decode_tps = decode_new_tokens / decode_time if decode_time > 0 else 0.0
+    if manual_split and decode_new_tokens > 0:
+        latency_ms_per_token = decode_time * 1000.0 / decode_new_tokens
+    else:
+        latency_ms_per_token = (
+            total_time * 1000.0 / total_new_tokens if total_new_tokens > 0 else 0.0
+        )
 
     print(
         f"\nGeneration benchmark (supplementary, not in the paper): "
         f"{n} prompts x {prefix_len} prefix tokens, {max_new_tokens} new tokens"
     )
     print(
-        f"  Decode TPS: {decode_tps:.1f} tokens/s | "
-        f"Latency: {latency_ms_per_token:.3f} ms/token"
+        f"  End-to-End TPS: {end_to_end_tps:.1f} tokens/s | "
+        f"Prefill TPS: {prefill_tps:.1f} tokens/s | "
+        f"Decode TPS: {decode_tps:.1f} tokens/s"
+    )
+    print(
+        f"  Prefill time: {prefill_time * 1000.0:.1f} ms | "
+        f"Decode time: {decode_time * 1000.0:.1f} ms | "
+        f"Decode latency: {latency_ms_per_token:.3f} ms/token"
     )
     print(
         f"  Peak GPU Memory: {peak_gpu_mem_gb:.2f} GB | "
-        f"Peak System Memory: {peak_sys_mem_gb:.2f} GB"
+        f"Peak System Memory (PSS): {peak_sys_mem_gb:.2f} GB"
     )
 
     return {
-        "gen_samples": n, "gen_prefix_len": prefix_len,
+        "gen_samples": n,
+        "gen_prefix_len": prefix_len,
         "gen_new_tokens": max_new_tokens,
         "gen_generated_tokens": total_new_tokens,
-        "gen_time_s": gen_time, "decode_tps": decode_tps,
+        "gen_time_s": total_time,
+        "prefill_time_s": prefill_time,
+        "decode_time_s": decode_time,
+        "prefill_tps": prefill_tps,
+        "decode_tps": decode_tps,
+        "end_to_end_tps": end_to_end_tps,
         "latency_ms_per_token": latency_ms_per_token,
         "peak_gpu_mem_gb": peak_gpu_mem_gb,
         "peak_sys_mem_gb": peak_sys_mem_gb,
     }
 
 
+# ---------------------------------------------------------------------------
+# Main evaluation
+# ---------------------------------------------------------------------------
 def evaluate_model(model, tokenizer, dataset, device, **kwargs):
-    max_seq_len = max(2, int(kwargs.get("max_seq_len", 384)))
-    eval_batch_size = int(kwargs.get("eval_batch_size", 8))
+    """Evaluate one model on the tokenised MiniPile test split."""
+    max_seq_len = max(2, int(kwargs.get("max_seq_len", 512)))
+    eval_batch_size = max(1, int(kwargs.get("eval_batch_size", 8)))
     report_bpb = bool(kwargs.get("report_bpb", True))
 
     paper_flops_tokens = kwargs.get("paper_flops_tokens", (2048, 4096))
     if isinstance(paper_flops_tokens, (int, float)):
         paper_flops_tokens = (int(paper_flops_tokens),)
 
-    enable_generation_benchmark = bool(
-        kwargs.get("enable_generation_benchmark", False)
-    )
+    enable_generation_benchmark = bool(kwargs.get("enable_generation_benchmark", False))
     gen_benchmark_samples = int(kwargs.get("gen_benchmark_samples", 64))
     gen_prefix_len = int(kwargs.get("gen_prefix_len", 128))
     gen_max_new_tokens = int(kwargs.get("gen_max_new_tokens", 128))
@@ -418,151 +535,154 @@ def evaluate_model(model, tokenizer, dataset, device, **kwargs):
     do_sample = bool(kwargs.get("do_sample", False))
 
     gen_prefix_len = max(1, min(gen_prefix_len, max_seq_len - 1))
-    gen_max_new_tokens = max(
-        1, min(gen_max_new_tokens, max_seq_len - gen_prefix_len)
-    )
+    gen_max_new_tokens = max(1, min(gen_max_new_tokens, max_seq_len - gen_prefix_len))
     gen_min_new_tokens = max(0, min(gen_min_new_tokens, gen_max_new_tokens))
 
+    if tokenizer is not None:
+        changed_pad = ensure_distinct_pad_token(tokenizer)
+        emb = model.get_input_embeddings()
+        if changed_pad and emb is not None and len(tokenizer) > emb.weight.shape[0]:
+            model.resize_token_embeddings(len(tokenizer))
     model.eval()
     unwrapped = model.module if hasattr(model, "module") else model
-    gpu_sampler = _get_gpu_sampler(device=device)
+    use_cuda = torch.cuda.is_available() and str(device).startswith("cuda")
+    cuda_device = torch.device(device) if use_cuda else None
+    gpu_sampler = _get_gpu_sampler(device)
     psutil.cpu_percent(interval=None)
 
-    is_pure_dynmoe = (
-        hasattr(unwrapped.config, "model_type")
-        and unwrapped.config.model_type == "dynmoe"
-    )
-    is_routing_prototype = False
-    if not is_pure_dynmoe:
-        for module in unwrapped.modules():
-            if hasattr(module, "update_biases") or hasattr(module, "thresholds"):
-                is_routing_prototype = True
-                break
+    moe_layers = get_moe_layers(unwrapped)
+    layer_e = [int(layer_n_experts(layer)) for layer in moe_layers]
+    num_moe_layers = len(moe_layers)
+    print(f"Attached {num_moe_layers} routing hooks (per-layer E_l={layer_e})")
 
-    n_experts = (
-        getattr(unwrapped.config, "n_routed_experts", None)
-        or getattr(unwrapped.config, "num_experts", 8)
-    )
+    device_t = torch.device(device)
+    global_counts = [
+        torch.zeros(e_l, dtype=torch.float64, device=device_t) for e_l in layer_e
+    ]
+    batch_counts = [
+        torch.zeros(e_l, dtype=torch.float64, device=device_t) for e_l in layer_e
+    ]
+    batch_vios = []
 
-    class ExpertHook:
-        def __init__(self, n_exp):
-            self.global_counts = np.zeros(n_exp, dtype=np.float64)
-            self.batch_vios = []
-            self.batch_counts = None
-            self.is_pure_dynmoe = is_pure_dynmoe
-            self.is_routing = is_routing_prototype
+    current_valid_mask = {"mask": None}
 
-        def __call__(self, module, inp, out):
-            if self.is_pure_dynmoe:
-                counts = (out[1] > 1e-8).float().sum(dim=0).detach().cpu().numpy()
-            elif self.is_routing:
-                counts = (out[0] > 1e-8).float().sum(dim=0).detach().cpu().numpy()
-            else:
-                topk_idx = out[0]
-                if topk_idx.is_floating_point():
-                    topk_idx = topk_idx.long()
-                counts = torch.bincount(
-                    topk_idx.flatten(),
-                    minlength=getattr(module, "n_routed_experts", n_experts),
-                ).cpu().numpy()
+    def make_hook(layer_idx, e_l):
+        def _hook(module, inputs, output):
+            counts, _valid = counts_from_gate_output(
+                output, e_l, valid_token_mask=current_valid_mask["mask"]
+            )
+            counts = counts.detach().to(device=device_t, dtype=torch.float64)
+            if counts.numel() != e_l:
+                return
+            global_counts[layer_idx].add_(counts)
+            batch_counts[layer_idx].add_(counts)
+        return _hook
 
-            if self.batch_counts is None:
-                self.batch_counts = counts.copy()
-            else:
-                self.batch_counts += counts
-            self.global_counts += counts
-
-        def reset_batch(self):
-            self.batch_counts = None
-
-    hook_obj = ExpertHook(n_experts)
     hooks = []
+    for layer_idx, layer in enumerate(moe_layers):
+        gate = layer.mlp.gate if hasattr(layer, "mlp") else layer.gate
+        hooks.append(gate.register_forward_hook(make_hook(layer_idx, layer_e[layer_idx])))
 
-    if hasattr(unwrapped, "model") and hasattr(unwrapped.model, "layers"):
-        layers = unwrapped.model.layers
-    elif (hasattr(unwrapped, "transformer")
-          and hasattr(unwrapped.transformer, "decoder")
-          and hasattr(unwrapped.transformer.decoder, "layers")):
-        layers = unwrapped.transformer.decoder.layers
-    elif hasattr(unwrapped, "layers"):
-        layers = unwrapped.layers
-    else:
-        layers = None
-
-    if layers is not None:
-        for layer in layers:
-            if hasattr(layer, "mlp") and hasattr(layer.mlp, "gate"):
-                hooks.append(layer.mlp.gate.register_forward_hook(hook_obj))
-    else:
-        for module in unwrapped.modules():
-            if hasattr(module, "n_routed_experts") and (
-                hasattr(module, "gate_proj") or hasattr(module, "thresholds")
-            ):
-                hooks.append(module.register_forward_hook(hook_obj))
-
-    num_moe_layers = len(hooks)
-    print(f"Attached {num_moe_layers} expert-balance hooks")
-
-    data_collator = DataCollatorForLanguageModeling(
+    collator = DataCollatorForLanguageModeling(
         tokenizer=tokenizer, mlm=False, pad_to_multiple_of=8
     )
     loader = DataLoader(
-        dataset, batch_size=eval_batch_size, collate_fn=data_collator,
-        shuffle=False, num_workers=0, pin_memory=True,
+        dataset,
+        batch_size=eval_batch_size,
+        collate_fn=collator,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=use_cuda,
     )
     num_batches = len(loader)
 
-    flop_batch = next(iter(loader), None)
-    measured_flops = 0
-    if flop_batch is not None:
-        flop_batch = {key: value.to(device) for key, value in flop_batch.items()
-                      if torch.is_tensor(value)}
-        flop_counter = FlopCounterMode(display=False)
-        with flop_counter, torch.no_grad():
-            model(**flop_batch)
-        measured_flops = flop_counter.get_total_flops()
-        del flop_batch
-        hook_obj.global_counts = np.zeros(n_experts, dtype=np.float64)
-        hook_obj.batch_vios = []
-        hook_obj.reset_batch()
+    backbone = getattr(unwrapped, "model", None)
+    lm_head = getattr(unwrapped, "lm_head", None)
+    if backbone is None:
+        backbone = unwrapped
+        lm_head = None
 
-    total_loss = 0.0
-    total_tokens = 0
-    total_bytes = 0
+    total_loss_t = torch.zeros((), dtype=torch.float64, device=device_t)
+    total_tokens_t = torch.zeros((), dtype=torch.float64, device=device_t)
+    eval_valid_tokens_t = torch.zeros((), dtype=torch.float64, device=device_t)
+    target_rows_for_bpb = []
     resources = []
-    eval_start = time.time()
+    forward_time = 0.0
 
     with torch.no_grad():
         for batch in loader:
-            hook_obj.reset_batch()
-            batch = {key: value.to(device) for key, value in batch.items()
-                     if torch.is_tensor(value)}
-            logits = model(**batch).logits
-            shift_logits = logits[..., :-1, :].contiguous()
-            shift_labels = batch["labels"][..., 1:].contiguous()
+            for counts in batch_counts:
+                counts.zero_()
+            batch = {
+                key: value.to(device)
+                for key, value in batch.items()
+                if torch.is_tensor(value)
+            }
+            labels = batch.pop("labels", None)
+            inputs = {
+                key: value
+                for key, value in batch.items()
+                if key in ("input_ids", "attention_mask", "position_ids")
+            }
+            attention_mask = inputs.get("attention_mask")
+            current_valid_mask["mask"] = attention_mask
+            if attention_mask is not None:
+                eval_valid_tokens_t = eval_valid_tokens_t + attention_mask.to(torch.float64).sum()
+            elif "input_ids" in inputs:
+                eval_valid_tokens_t = eval_valid_tokens_t + float(inputs["input_ids"].numel())
 
-            loss = torch.nn.functional.cross_entropy(
-                shift_logits.view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
-                reduction="none",
-                ignore_index=-100,
-            )
-            total_loss += loss.float().sum().item()
-            total_tokens += (shift_labels != -100).sum().item()
+            # Time only the forward + chunked loss, with a sync boundary so
+            # the GPU work is attributed to this batch.
+            if use_cuda:
+                torch.cuda.synchronize(cuda_device)
+            start = time.perf_counter()
+            outputs = backbone(**inputs, use_cache=False, return_dict=True)
+            hidden = getattr(outputs, "last_hidden_state", None)
+            if hidden is None and isinstance(outputs, (tuple, list)):
+                hidden = outputs[0]
+            loss_part = token_part = None
+            if labels is not None and hidden is not None and lm_head is not None:
+                loss_part, token_part = _chunked_shifted_loss(lm_head, hidden, labels)
+            if use_cuda:
+                torch.cuda.synchronize(cuda_device)
+            forward_time += time.perf_counter() - start
 
-            if report_bpb:
-                total_bytes += _count_target_utf8_bytes(tokenizer, shift_labels)
+            if loss_part is not None:
+                total_loss_t = total_loss_t + loss_part.detach()
+                total_tokens_t = total_tokens_t + token_part.detach()
+            if report_bpb and labels is not None:
+                # Store only predicted-token targets for post-loop decoding.
+                target_rows_for_bpb.append(labels[:, 1:].detach().cpu())
 
-            if hook_obj.batch_counts is not None:
-                total = hook_obj.batch_counts.sum()
-                if total > 0:
-                    expected = total / len(hook_obj.batch_counts)
-                    hook_obj.batch_vios.append(
-                        np.max(np.abs(hook_obj.batch_counts - expected)) / total
-                    )
+            # Per-layer unified batch MaxVio computed on-device, with a single
+            # host synchronisation per batch instead of one per layer.
+            if batch_counts:
+                layer_vios = torch.stack([max_vio_tensor(c) for c in batch_counts])
+                layer_nonempty = torch.stack(
+                    [c.detach().sum() > 0 for c in batch_counts]
+                ).to(layer_vios.dtype)
+                denom = layer_nonempty.sum()
+                mean_vio = (layer_vios * layer_nonempty).sum() / denom.clamp_min(1.0)
+                nan = torch.full_like(mean_vio, float("nan"))
+                value = float(torch.where(denom > 0.0, mean_vio, nan).item())
+                if math.isfinite(value):
+                    batch_vios.append(value)
+
+            del outputs, hidden, loss_part, token_part
+            # Sampled outside the timed region.
             take_resource_snapshot(resources, device=device, gpu_sampler=gpu_sampler)
 
-    forward_time = time.time() - eval_start
+    for hook in hooks:
+        hook.remove()
+
+    total_loss = float(total_loss_t.item())
+    total_tokens = int(total_tokens_t.item())
+    eval_valid_tokens = int(eval_valid_tokens_t.item())
+    if use_cuda:
+        torch.cuda.synchronize(cuda_device)
+
+    # BPB decoding happens after the timed loop.
+    total_bytes = _count_targets_utf8_bytes(tokenizer, target_rows_for_bpb) if report_bpb else 0
 
     avg_loss = total_loss / total_tokens if total_tokens else float("inf")
     perplexity = math.exp(avg_loss) if total_tokens else float("inf")
@@ -571,85 +691,75 @@ def evaluate_model(model, tokenizer, dataset, device, **kwargs):
         if report_bpb and total_bytes > 0 else None
     )
 
-    total_counts = hook_obj.global_counts.sum()
-    if total_counts > 0:
-        expected = total_counts / len(hook_obj.global_counts)
-        global_vio = np.max(np.abs(hook_obj.global_counts - expected)) / total_counts
-    else:
-        global_vio = 0.0
-
-    batch_vios = hook_obj.batch_vios
+    global_counts_np = [counts.detach().cpu().numpy().astype(np.float64) for counts in global_counts]
+    per_layer_vio = per_layer_max_vio(global_counts_np)
+    global_vio = mean_max_vio(global_counts_np)
     avg_batch_vio = float(np.mean(batch_vios)) if batch_vios else 0.0
     min_batch_vio = float(np.min(batch_vios)) if batch_vios else 0.0
     max_batch_vio = float(np.max(batch_vios)) if batch_vios else 0.0
-    avg_flops = measured_flops / 1e9 if measured_flops else 0.0
-    inference_gflops = (
-        measured_flops * num_batches / forward_time / 1e9
-        if measured_flops and forward_time > 0 else 0.0
-    )
 
-    if is_pure_dynmoe or is_routing_prototype:
-        avg_activated = (
-            hook_obj.global_counts.sum() / (total_tokens * num_moe_layers)
-            if total_tokens > 0 and num_moe_layers > 0 else 0.0
-        )
-    else:
-        avg_activated = getattr(unwrapped.config, "num_experts_per_tok", 2) or 2
-    if not avg_activated:
-        avg_activated = getattr(unwrapped.config, "num_experts_per_tok", 2) or 2
+    avg_k_per_layer = [
+        (float(c.sum()) / float(eval_valid_tokens)) if eval_valid_tokens > 0 else 0.0
+        for c in global_counts_np
+    ]
+    avg_activated = float(np.mean(avg_k_per_layer)) if avg_k_per_layer else 0.0
 
-    total_params = sum(parameter.numel() for parameter in unwrapped.parameters())
-    activated_params = _estimate_activated_params(
-        unwrapped.config, total_params, avg_activated, num_moe_layers
+    active_summary = active_parameter_summary(
+        unwrapped,
+        avg_k_per_layer=avg_k_per_layer,
+        counts_per_layer=global_counts_np,
     )
-    if not activated_params:
-        has_moe_config = hasattr(unwrapped.config, "n_routed_experts")
-        if not (is_pure_dynmoe or is_routing_prototype or has_moe_config):
-            activated_params = total_params
-        else:
-            n_shared = getattr(unwrapped.config, "n_shared_experts", 2) or 2
-            moe_inter = getattr(unwrapped.config, "moe_intermediate_size", 1408)
-            hidden_size = getattr(unwrapped.config, "hidden_size", 2048)
-            expert_params = 3 * moe_inter * hidden_size
-            activated_params = (
-                (n_shared + avg_activated) * expert_params * (num_moe_layers or 1)
-            )
-    activated_params = int(activated_params)
-    active_param_ratio = (
-        100.0 * activated_params / total_params if total_params else 0.0
+    total_params = int(active_summary["total_params"])
+    activated_params = int(active_summary["active_params"])
+    active_param_ratio = 100.0 * activated_params / total_params if total_params else 0.0
+
+    # Analytical FLOPs over all evaluated tokens (no custom-GEMM undercount).
+    total_flops = analytical_forward_flops(
+        activated_params, total_tokens, unwrapped.config, seq_len=max_seq_len
     )
+    avg_flops = total_flops / max(num_batches, 1) / 1e9
+    inference_gflops = total_flops / forward_time / 1e9 if forward_time > 0 else 0.0
+    avg_tps = total_tokens / forward_time if forward_time > 0 else 0.0
 
     paper_flops = {
-        int(seq_len): _paper_flops(unwrapped.config, activated_params, int(seq_len))
+        int(seq_len): paper_flops_per_sequence(
+            activated_params, unwrapped.config, int(seq_len)
+        )
         for seq_len in paper_flops_tokens
     }
-
-    for hook in hooks:
-        hook.remove()
 
     gen_metrics = None
     if enable_generation_benchmark:
         try:
             gen_metrics = _run_generation_benchmark(
-                model=unwrapped, tokenizer=tokenizer, dataset=dataset,
-                device=device, num_samples=gen_benchmark_samples,
-                prefix_len=gen_prefix_len, max_new_tokens=gen_max_new_tokens,
-                batch_size=eval_batch_size, min_new_tokens=gen_min_new_tokens,
-                repetition_penalty=repetition_penalty, temperature=temperature,
-                num_beams=num_beams, do_sample=do_sample,
+                model=unwrapped,
+                tokenizer=tokenizer,
+                dataset=dataset,
+                device=device,
+                num_samples=gen_benchmark_samples,
+                prefix_len=gen_prefix_len,
+                max_new_tokens=gen_max_new_tokens,
+                batch_size=eval_batch_size,
+                min_new_tokens=gen_min_new_tokens,
+                repetition_penalty=repetition_penalty,
+                temperature=temperature,
+                num_beams=num_beams,
+                do_sample=do_sample,
                 warmup_batches=gen_warmup_batches,
             )
         except Exception as exc:
             print(f"[evaluate_model] Generation benchmark failed: {exc}")
 
-    avg_tps = total_tokens / forward_time if forward_time > 0 else 0.0
     avg_cpu = float(np.mean([row["cpu"] for row in resources])) if resources else 0.0
     avg_gpu = float(np.mean([row["gpu"] for row in resources])) if resources else 0.0
     avg_smem = float(np.mean([row["smem"] for row in resources])) if resources else 0.0
     avg_gmem = float(np.mean([row["gmem"] for row in resources])) if resources else 0.0
 
+    dtype_name = str(next(unwrapped.parameters()).dtype).replace("torch.", "")
     results = {
         "Dataset":                              "MiniPile",
+        "Model Path":                           str(kwargs.get("model_path", "")),
+        "Evaluation dtype":                     dtype_name,
         "Average TPS (inference)":              f"{avg_tps:.1f}",
         "Average CPU Usage (%)":                f"{avg_cpu:.1f}",
         "Average GPU Usage (%)":                f"{avg_gpu:.1f}",
@@ -662,6 +772,9 @@ def evaluate_model(model, tokenizer, dataset, device, **kwargs):
         "Min Batch MaxVIO":                     f"{min_batch_vio:.4f}",
         "Max Batch MaxVIO":                     f"{max_batch_vio:.4f}",
         "Avg Activated Experts":                f"{avg_activated:.2f}",
+        "Average Active k_l":                   f"{avg_activated:.2f}",
+        "Per-Layer Avg Active k_l":             format_float_list(avg_k_per_layer),
+        "Per-Layer E_l":                        format_int_list(layer_e),
         "Total Parameters":                     f"{total_params:,}",
         "Total Active Parameters (inference)":  f"{activated_params:,}",
         "Active Parameter Ratio (%)":           f"{active_param_ratio:.2f}",
@@ -675,17 +788,27 @@ def evaluate_model(model, tokenizer, dataset, device, **kwargs):
         results[f"FLOPs per {tag} Tokens (T)"] = f"{flops / 1e12:.2f}"
 
     if gen_metrics is not None:
-        results.update({
-            "Autoregressive Decode TPS (tokens/sec)": f"{gen_metrics['decode_tps']:.1f}",
-            "Autoregressive Latency (ms/token)":      f"{gen_metrics['latency_ms_per_token']:.3f}",
-            "Peak GPU Memory (GB)":                   f"{gen_metrics['peak_gpu_mem_gb']:.2f}",
-            "Peak System Memory (GB)":                f"{gen_metrics['peak_sys_mem_gb']:.2f}",
-        })
+        results.update(
+            {
+                "Autoregressive End-to-End TPS (tokens/sec)": f"{gen_metrics['end_to_end_tps']:.1f}",
+                "Autoregressive Prefill TPS (tokens/sec)": f"{gen_metrics['prefill_tps']:.1f}",
+                "Autoregressive Decode TPS (tokens/sec)": f"{gen_metrics['decode_tps']:.1f}",
+                "Autoregressive Latency (ms/token)": f"{gen_metrics['latency_ms_per_token']:.3f}",
+                "Peak GPU Memory (GB)": f"{gen_metrics['peak_gpu_mem_gb']:.2f}",
+                "Peak System Memory (GB)": f"{gen_metrics['peak_sys_mem_gb']:.2f}",
+            }
+        )
 
     print("\n" + "=" * 70)
     print("EVALUATION RESULTS - MINIPILE")
     print("=" * 70)
-    print(pd.DataFrame(list(results.items()), columns=["Metric", "Value"]).to_string(index=False))
+    print(
+        pd.DataFrame(list(results.items()), columns=["Metric", "Value"]).to_string(
+            index=False
+        )
+    )
     print("=" * 70)
-
     return results
+
+
+__all__ = ["evaluate_model", "take_resource_snapshot"]

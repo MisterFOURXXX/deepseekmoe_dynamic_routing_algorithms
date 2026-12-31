@@ -1,21 +1,34 @@
+"""Tunable constants and paths for the 1D domain-stratified preprocessing."""
 import json
 import os
+
+# huggingface_hub reads these constants at import time, so they must be set
+# before `datasets` is imported. SlimPajama shards are hundreds of MB and the
+# 10 s default read timeout restarts the connection on slow links; 600 s lets
+# hf_hub_download finish a chunk and resume instead of timing out.
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "600")
+os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "60")
 
 from datasets import load_dataset_builder
 
 from .statistical_sample import PAPER_DOMAIN_SHARES
 
-HF_TOKEN             = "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"
+HF_TOKEN             = os.environ.get("HF_TOKEN", "")
 TOKENIZER_NAME       = "deepseek-ai/deepseek-moe-16b-base"
 
 # Default parameters (can be overridden from the notebook).
+# MINORITY_MARGIN_ERROR is a RELATIVE margin: 0.03 = +-3% of the quantity being
+# estimated.  SlimPajama applies it to the StackExchange minority share; MiniPile
+# has no domain labels and applies it to p = 0.5 (see BENCH_SAMPLE_RATIO below).
 MAX_SEQ_LEN              = 512
 MINORITY_CONFIDENCE      = 0.95
 MINORITY_MARGIN_ERROR    = 0.03
 
-# Cochran's finite-population
-# Finite-population size
-# n  = n0 / (1 + (n0-1)/N) 
+# Cochran's finite-population correction, n = n0 / (1 + (n0 - 1) / N).
+# The parent split is finite (5.49M rows) and rows are drawn WITHOUT replacement,
+# so the finite-population size is the statistically correct one:
+#   infinite: n0 = z^2 (1-p) / (e^2 p) = 182,123
+#   finite  : n  = n0 / (1 + (n0-1)/N)  = 176,274
 # Set this to False to reproduce the published infinite-population figures.
 USE_FINITE_POPULATION_CORRECTION = True
 
@@ -25,19 +38,26 @@ USE_FINITE_POPULATION_CORRECTION = True
 DOMAIN_SHARE_SOURCE      = "measured"
 
 # Fraction of each *finished* SlimPajama split that is kept on disk.
+# The stratified design is always drawn at full size first and this uniform
 # random subsample is applied afterwards, so the four splits stay disjoint and
-SAMPLE_RATIO       = 1.0  
+# keep their domain mixture in expectation.  1.0 keeps every designed row.
+SAMPLE_RATIO       = 1.0
 SAMPLE_SEED        = 44
 
-# Fraction of the (decontaminated) MiniPile test split that is evaluated.
-# 1.0 keeps the full published split; below 1.0 the draw is
-# min(Cochran n, ratio * N) rows, i.e. a smoke test.
+# Upper bound on the MiniPile draw as a fraction of the clean test split.
+# The MiniPile test split has no category column, so the draw is sized by
+# Cochran's formula with p = 0.5 instead of the SlimPajama minority share:
+#   95 % confidence, 3 % relative margin -> 4,268 rows.
+# 1.0 means "no cap" (the Cochran size is used); below 1.0 the draw is
+# min(Cochran n, ratio * N) for a quick smoke test.
 BENCH_SAMPLE_RATIO = 1.0
 
 PRETRAIN_SEED      = 42
 FINETUNE_SEED      = 43
 
-# MiniPile test-split size.
+# MiniPile test-split size.  ``load_dataset_builder`` exposes it on
+# ``info.splits``; the old ``split=`` argument always raised and left the size
+# at a hard-coded fallback.  An offline / Hub failure must not abort the import.
 def _minipile_test_rows(default=10_000):
     try:
         split_info = load_dataset_builder("JeanKaddour/minipile").info.splits.get("test")
@@ -64,8 +84,14 @@ VOCAB_SIZE              = 102400
 KL_TARGET_MAX_DOCS      = 50_000
 KL_REFERENCE_MAX_DOCS   = 100_000
 
-DATASET_ROOT = "/workspace/deepseekmoe_dynamic_routing_algorithms/dataset"
-REPO_ROOT    = "/workspace/deepseekmoe_dynamic_routing_algorithms"
+DATASET_ROOT = os.environ.get(
+    "DEEPSEEK_DATASET_ROOT",
+    "/workspace/deepseekmoe_dynamic_routing_algorithms/dataset",
+)
+REPO_ROOT    = os.environ.get(
+    "DEEPSEEK_REPO_ROOT",
+    "/workspace/deepseekmoe_dynamic_routing_algorithms",
+)
 
 DEFAULT_TOKENIZER_PATH  = os.path.join(DATASET_ROOT, "tokenizer")
 DEFAULT_TRAIN_PATH      = os.path.join(DATASET_ROOT, "slimpajama_train")
@@ -96,6 +122,14 @@ DOMAIN_SHARES_FILE  = os.path.join(DATASET_ROOT, "_domain_shares.json")
 
 def _resolve_domain_shares():
     """Stratification weights, measured from the corpus when available.
+
+    ``build_slimpajama`` writes the measured document shares to
+    ``DOMAIN_SHARES_FILE``; importing the package after a run therefore exposes
+    the *measured* weights as ``DOMAIN_SHARES``.  Before the corpus has ever
+    been counted (fresh checkout) the published Table-4 values are used purely
+    as a placeholder.
+
+    Returns ``(shares, origin)``.
     """
     try:
         with open(DOMAIN_SHARES_FILE, "r") as f:

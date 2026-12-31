@@ -14,17 +14,52 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from transformers import TrainerCallback
 
+from ..memory_utils import process_tree_pss_gb
+from ..precision_utils import all_reduce_sum_tensor, broadcast_tensor, distributed_info
+from .routing_metrics import (
+    active_parameter_summary, analytical_forward_flops, counts_from_gate_output,
+    format_float_list, format_int_list, get_moe_layers, layer_n_experts,
+    max_vio_tensor, mean_max_vio, per_layer_max_vio,
+)
+
+
+def _unwrap(model):
+    return model.module if hasattr(model, 'module') else model
+
 from .config import (
     MAX_SEQ_LEN,
     PER_DEVICE_BATCH,
     GRAD_ACCUM,
-    EARLY_STOPPING_PATIENCE,
-    EARLY_STOPPING_THRESHOLD,
     world_size,
 )
 
 
 def _ensure_usable_mpl_backend():
+    """
+    Drop ``MPLBACKEND`` when it names a backend that is not installed.
+
+    Colab and IPython export
+    ``MPLBACKEND=module://matplotlib_inline.backend_inline`` to the kernel and
+    to every process it spawns.  In a virtualenv where ``matplotlib_inline``
+    is not installed, ``import matplotlib`` then aborts before any user code
+    runs::
+
+        ValueError: Key backend: 'module://matplotlib_inline.backend_inline'
+        is not a valid value for backend
+
+    Looking up the *full* dotted path matters: ``find_spec`` imports the
+    package ``__init__`` first, so a backend whose package exists but whose
+    dependency is missing (``matplotlib_inline`` without ``IPython``) is
+    detected here instead of dying later inside ``plt.subplots()`` with
+    ``ModuleNotFoundError: No module named 'IPython'``.
+
+    This runs at import time (and again before plotting) so that importing
+    any part of this module repairs the environment for everything that
+    imports matplotlib afterwards.  Removing the variable lets matplotlib
+    pick a real backend (Agg in a headless process) instead of crashing the
+    whole run.  When the backend really is usable (a notebook) nothing is
+    changed.
+    """
     backend = os.environ.get("MPLBACKEND", "")
     if not backend.startswith("module://"):
         return
@@ -38,7 +73,10 @@ def _ensure_usable_mpl_backend():
         os.environ.pop("MPLBACKEND", None)
 
 
+# Run the guard at import time: a Colab kernel exports MPLBACKEND to child
+# interpreters even when they cannot import that backend module.
 _ensure_usable_mpl_backend()
+
 
 _RESOURCE_METRICS_FILE = "resource_metrics.json"
 _MOE_METRICS_FILE = "moe_metrics.json"
@@ -55,6 +93,18 @@ def _valid_seq_len(value):
 
 
 def _resolve_max_seq_len(args=None, model=None, tokenizer=None, default=None):
+    """
+    Resolve the sequence length used by the current run.
+
+    Priority:
+      1. explicit callback argument
+      2. MAX_SEQ_LEN environment variable
+      3. args.max_seq_length / args.max_length / ...
+      4. config.MAX_SEQ_LEN
+      5. model.config.max_position_embeddings / ...
+      6. tokenizer.model_max_length
+      7. 512
+    """
     candidates = [default]
     candidates.append(os.environ.get("MAX_SEQ_LEN"))
 
@@ -86,6 +136,17 @@ def _resolve_max_seq_len(args=None, model=None, tokenizer=None, default=None):
 
 
 def _runtime_batch_shape(args=None, per_device_batch=None, grad_accum=None):
+    """
+    ``(per_device_batch, world_size, grad_accum)`` actually used by the run.
+
+    The explicit ``per_device_batch`` / ``grad_accum`` passed by the training
+    script win. Otherwise ``args`` is used, and the module-level constants from
+    ``.config`` are only the last fallback: the notebook sets ``GRAD_ACCUM``
+    once, but the Trainer may run with a different effective accumulation (or
+    on a different number of ranks). This keeps ``tokens_per_step``,
+    ``Tokens/s`` and the token axis of the plots consistent with the step
+    counts the Trainer actually reports.
+    """
     per_device = _valid_seq_len(per_device_batch)
     accum = _valid_seq_len(grad_accum)
 
@@ -118,6 +179,7 @@ def _tokens_per_step(
     per_device_batch=None,
     grad_accum=None,
 ):
+    """Tokens consumed by one optimizer step (padded length, i.e. an upper bound)."""
     seq_len = _valid_seq_len(max_seq_len)
     if seq_len is None:
         seq_len = _resolve_max_seq_len()
@@ -145,6 +207,7 @@ def _is_main_process(args, state):
 
 
 def _distributed_world_size():
+    """Number of ranks, or 1 when torch.distributed is not initialised."""
     try:
         import torch.distributed as dist
 
@@ -156,6 +219,10 @@ def _distributed_world_size():
 
 
 def _all_reduce_sum(tensor):
+    """
+    Sum ``tensor`` over all ranks. No-op when running on a single process, so
+    the same callback works for one GPU and for N GPUs.
+    """
     try:
         import torch.distributed as dist
 
@@ -188,6 +255,7 @@ def _write_monitoring_file(
     per_device_batch=None,
     grad_accum=None,
 ):
+    """Persist one metric list next to the checkpoint so it survives cleanup."""
     if args is None or not _is_main_process(args, state):
         return None
 
@@ -232,18 +300,28 @@ def _write_monitoring_file(
 
 
 def _max_vio(counts):
-    counts = np.asarray(counts, dtype=np.float64).ravel()
-    if counts.size == 0:
-        return 0.0
-    total = float(counts.sum())
-    if total <= 0.0:
-        return 0.0
+    """Unified per-layer MaxVio, delegating to :mod:`routing_metrics`.
 
-    mean_load = total / counts.size
-    return float((float(counts.max()) - mean_load) / mean_load)
+    ``K_l = sum_i c_{l,i}`` and
+    ``MaxVio_l = max_i |c_{l,i} - K_l / E_l| / K_l``.
+    Kept as a private compatibility wrapper; training and evaluation use the
+    shared helpers directly.
+    """
+    from .routing_metrics import max_vio_from_counts
+
+    return max_vio_from_counts(counts)
 
 
 def _max_vio_ceiling(n_experts, k):
+    """
+    Largest value Eq. (4) can return for a top-k router on ``n_experts``.
+
+    total collapse onto a single k-set  ->  max/mean = n/k
+                                        ->  MaxVio = (n - k) / k
+
+    64 experts with top-6 gives 9.667. Returns ``None`` when k is unknown or
+    outside (0, n).
+    """
     try:
         n = int(n_experts)
         k = float(k)
@@ -255,6 +333,7 @@ def _max_vio_ceiling(n_experts, k):
 
 
 def _positive_float(value):
+    """``float(value)`` when it is a finite positive number, else ``None``."""
     try:
         value = float(value)
     except (TypeError, ValueError):
@@ -265,6 +344,12 @@ def _positive_float(value):
 
 
 def _finite_float(value):
+    """``float(value)`` when it is finite (zero allowed), else ``None``.
+
+    Losses use this instead of ``_positive_float``: a cross-entropy of exactly
+    0.0 is legal (and, at the time of writing, a plausible sign that a
+    label-shift is wrong), so it must be reported rather than dropped.
+    """
     try:
         value = float(value)
     except (TypeError, ValueError):
@@ -275,6 +360,20 @@ def _finite_float(value):
 
 
 def _normalize_max_vio(value, ceiling):
+    """
+    ``MaxVIO / ceiling`` clipped to [0, 1], or ``None`` when undefined.
+
+    The ceiling ``(n_experts - k) / k`` is a property of the router shape, not
+    of the batch, so normalizing the already-averaged value is identical to
+    averaging the per-layer ratios:
+
+        mean_layers(MaxVIO_l) / ceiling == mean_layers(MaxVIO_l / ceiling)
+
+    Doing it here means the normalized value exists for every epoch, including
+    epoch 0 of a dynamic router whose ``k`` is only known after the validation
+    pass. ``overflow`` is reported so a dispatch sparser than ``k`` can be
+    flagged instead of silently clipped.
+    """
     if ceiling is None or ceiling <= 0.0:
         return None, False
     if value is None or not np.isfinite(value):
@@ -285,26 +384,45 @@ def _normalize_max_vio(value, ceiling):
 
 
 def _mean_max_vio(per_layer_counts):
-    values = [
-        _max_vio(counts)
-        for counts in per_layer_counts
-        if np.asarray(counts, dtype=np.float64).sum() > 0.0
-    ]
-    return float(np.mean(values)) if values else 0.0
+    """Mean of unified per-layer MaxVio values (empty layers skipped)."""
+    return mean_max_vio(per_layer_counts)
 
 
 class _GpuSampler:
+    """
+    Per-device GPU utilisation and used memory for any number of GPUs.
+
+    NVML (module ``pynvml``, shipped by both ``nvidia-ml-py`` and the
+    deprecated ``pynvml`` package) is preferred because a sample costs
+    microseconds and therefore does not perturb the step it measures.
+    ``nvidia-smi`` is only a fallback: spawning a process on a timer burns CPU
+    and serialises against the driver.
+
+    Device discovery is dynamic:
+
+      * the NVML handles are matched to the CUDA devices visible to this
+        process by UUID, so ``CUDA_VISIBLE_DEVICES`` ordering is respected;
+      * if UUID matching is impossible, all NVML devices are used and the
+        labels are ``gpu:<index>``;
+      * ``refresh()`` re-discovers the set (called once per epoch), so a change
+        in visible devices between epochs does not corrupt the metrics.
+
+    ``sample()`` returns ``{label: (util_pct, mem_gb)}``; per-device failures
+    are skipped instead of aborting the sample.
+    """
+
     _SMI_FIELDS = "index,uuid,utilization.gpu,memory.used"
 
     def __init__(self):
         self._nvml = None
         self._mode = "none"
-        self._devices = []          
+        self._devices = []          # [(label, nvml_handle or smi index)]
         self._labels = []
         self._checked = False
         self._warned = False
         self._lock = threading.RLock()
 
+    # ── discovery ──────────────────────────────────────────────────────
     @staticmethod
     def _cuda_device_count():
         try:
@@ -424,6 +542,7 @@ class _GpuSampler:
                 self._warned = True
 
     def refresh(self):
+        """Re-discover the device set. Cheap; called once per epoch."""
         with self._lock:
             previous = list(self._labels)
             self._checked = False
@@ -438,7 +557,9 @@ class _GpuSampler:
     def labels(self):
         return list(self._labels)
 
+    # ── sampling ───────────────────────────────────────────────────────
     def sample(self):
+        """Return ``{label: (util_pct, mem_gb)}``, or ``None`` if unreadable."""
         if not self._checked:
             self.ensure_ready()
         if self._mode in ("nvml-cuda", "nvml-all"):
@@ -489,15 +610,58 @@ class _GpuSampler:
             try:
                 readings[f"gpu:{index}"] = (float(util), float(mem) / 1024.0)
             except ValueError:
+                # e.g. "[N/A]" on MIG or an unsupported driver query
                 continue
         return readings or None
 
 
 class ResourceMonitorCallback(TrainerCallback):
+    """
+    Time-weighted mean and peak GPU usage, CPU usage, GPU memory and system
+    memory per epoch, for one GPU or many.
+
+    Why a sampling thread
+    ---------------------
+    Sampling once per ``on_step_end`` measured only the few instants where the
+    optimizer stepped, and ``psutil.cpu_percent(interval=None)`` returns ``0.0``
+    on its first call in a thread, so every epoch used to open with one bogus
+    0 % CPU sample. Here a daemon thread samples every ``sample_interval``
+    seconds from ``on_epoch_begin`` to ``on_epoch_end``:
+
+      * ``cpu_pct`` / ``cpu_pct_peak``
+                       mean and worst 0.5 s window of
+                       ``psutil.cpu_percent(interval=None)``. The value is
+                       system-wide over all logical cores; multiply by
+                       ``psutil.cpu_count()/100`` for busy-core count.
+      * ``gpu_util`` / ``gpu_util_peak``
+                       mean and peak NVML utilisation. The aggregate mean is
+                       the mean of the per-device means; the aggregate peak is
+                       the busiest device at its busiest moment.
+      * ``gpu_mem_gb`` / ``gpu_mem_gb_peak``
+                       mean and peak resident GPU memory. Same aggregation.
+      * ``sys_mem_gb`` / ``sys_mem_gb_peak``
+                       mean and peak system RAM in use.
+      * ``tokens_per_sec``
+                       tokens of the epoch over wall time, where the token
+                       count is ``steps x tokens_per_step`` (padded length, so
+                       a slight upper bound on real tokens).
+
+    Per-device detail is written to ``stats["gpus"]`` as
+    ``{label: {util_mean, util_peak, mem_mean_gb, mem_peak_gb}}``.
+
+    Sampling intervals are approximately equal (``Event.wait``), so the plain
+    mean is the time-weighted mean. Sampling stops when the training epoch
+    ends, so the validation pass in ``MoEMetricsCallback.on_epoch_end`` is not
+    included in these numbers. In distributed runs only rank 0 writes and
+    prints, and NVML reports every GPU visible on rank 0's node.
+    """
+
     def __init__(self, max_seq_len=None, sample_interval=0.5,
                  per_device_batch=None, grad_accum=None):
         self.max_seq_len = _valid_seq_len(max_seq_len)
         self.sample_interval = max(0.05, float(sample_interval))
+        # Explicit batch shape from the training script (``PER_DEVICE_BATCH`` /
+        # ``GRAD_ACCUM``); ``None`` keeps resolving it from ``args``/config.
         self.per_device_batch = _valid_seq_len(per_device_batch)
         self.grad_accum = _valid_seq_len(grad_accum)
         self.epoch_start_time = None
@@ -505,8 +669,6 @@ class ResourceMonitorCallback(TrainerCallback):
         self.resource_metrics = []
         self.step_count = 0
         self._last_step = None
-
-        self._process = psutil.Process(os.getpid())
 
         self._gpu = _GpuSampler()
         self._stop = threading.Event()
@@ -549,8 +711,12 @@ class ResourceMonitorCallback(TrainerCallback):
         self._last_step = None
         self._reset_samples()
 
+        # Re-discover the GPU set: handles single-GPU, multi-GPU and a changed
+        # CUDA_VISIBLE_DEVICES between runs without any configuration.
         self._gpu.refresh()
 
+        # Prime the CPU counter: the first call in a thread always returns 0.0
+        # and would otherwise become a fake 0 % sample at the start of the epoch.
         try:
             psutil.cpu_percent(interval=None)
         except Exception:
@@ -566,30 +732,8 @@ class ResourceMonitorCallback(TrainerCallback):
 
     def _record_sample(self, cpu_interval=None):
         self._cpu_samples.append(float(psutil.cpu_percent(interval=cpu_interval)))
-        
-        # ── ACCURATE SYSTEM MEMORY TRACKING (PSS) ──
-        # Use PSS (Proportional Set Size) to avoid double-counting shared memory 
-        # (like Arrow dataset mmap or PyTorch shared tensors between workers).
-        try:
-            try:
-                # Linux only: PSS correctly handles shared memory
-                mem_bytes = self._process.memory_full_info().pss
-                for child in self._process.children(recursive=True):
-                    try:
-                        mem_bytes += child.memory_full_info().pss
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        pass
-            except AttributeError:
-                # Fallback to USS if PSS is not available (e.g., non-Linux)
-                mem_bytes = self._process.memory_full_info().uss
-                for child in self._process.children(recursive=True):
-                    try:
-                        mem_bytes += child.memory_full_info().uss
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        pass
-            self._sys_mem_samples.append(mem_bytes / (1024.0 ** 3))
-        except Exception:
-            self._sys_mem_samples.append(0.0)
+        # Process-tree PSS (not summed RSS/system-wide used memory).
+        self._sys_mem_samples.append(float(process_tree_pss_gb()))
 
         readings = self._gpu.sample()
         if not readings:
@@ -603,6 +747,7 @@ class ResourceMonitorCallback(TrainerCallback):
             try:
                 self._record_sample()
             except Exception:
+                # Telemetry must never kill training.
                 continue
 
     def _stop_sampling(self):
@@ -613,6 +758,15 @@ class ResourceMonitorCallback(TrainerCallback):
             thread.join(timeout=max(1.0, 2.0 * self.sample_interval))
 
     def on_step_end(self, args, state, control, **kwargs):
+        """
+        Count one *optimizer* step's tokens.
+
+        ``Trainer`` calls ``on_step_end`` for **every micro-batch** of a
+        gradient-accumulation cycle; ``state.global_step`` only advances on the
+        step that actually updates the weights. Counting per callback would
+        multiply the token total (and ``Tokens/s``) by the accumulation factor,
+        so only a changed ``global_step`` is counted.
+        """
         step = int(getattr(state, "global_step", 0) or 0)
         if self._last_step is not None and step == self._last_step:
             return
@@ -630,6 +784,8 @@ class ResourceMonitorCallback(TrainerCallback):
         self._stop_sampling()
 
         if not self._cpu_samples:
+            # Epoch was shorter than one sampling interval; take a blocking
+            # reading instead of reporting 0.0.
             try:
                 self._record_sample(cpu_interval=0.1)
             except Exception:
@@ -731,6 +887,21 @@ class ResourceMonitorCallback(TrainerCallback):
 
 
 class MoEMetricsCallback(TrainerCallback):
+    """Routing metrics for fixed Top-K and DYNMoE models.
+
+    The callback keeps the original print/table format (``Epoch ... Metrics``
+    and the ``Training Results Summary`` table) and extends it with the
+    hard-pruning fields required by the revised approach:
+
+    * per-layer ``E_l`` and per-layer average active ``k_l``;
+    * exact total/active parameter counts from actual expert shapes;
+    * one unified MaxVio definition, computed per MoE layer and then averaged.
+
+    Routing counts are accumulated on the GPU.  Materialising them to CPU only
+    happens at logging/audit boundaries (``on_step_end`` / ``on_epoch_end``).
+    """
+
+    # Tokens per LM-head chunk; keeps logits ~100 MB instead of B*S*V.
     _LOSS_CHUNK = 256
 
     def __init__(
@@ -738,8 +909,8 @@ class MoEMetricsCallback(TrainerCallback):
         eval_dataset,
         tokenizer,
         data_collator,
-        early_stop_patience=EARLY_STOPPING_PATIENCE,
-        early_stop_threshold=EARLY_STOPPING_THRESHOLD,
+        early_stop_patience=3,
+        early_stop_threshold=0.001,
         max_seq_len=None,
         drive_bias_updates=False,
         k_reference=None,
@@ -761,6 +932,10 @@ class MoEMetricsCallback(TrainerCallback):
         self.max_vio_norm_values = []
         self.batch_max_vio_norm_values = []
         self.gflops_values = []
+        self.avg_k_l_values = []
+        self.active_params_values = []
+        self.experts_per_layer_values = []
+        self.final_model_summary = None
 
         self.hooks = []
         self.gates = []
@@ -772,11 +947,12 @@ class MoEMetricsCallback(TrainerCallback):
         self._k_reference = self._k_pinned
         self._k_source = "k_reference" if self._k_pinned else None
         self._warned_no_k = False
-        self._warned_norm_overflow = False
         self._warned_ceiling_below_one = False
 
+        # Training: one GPU accumulator per optimizer step.
         self.step_layer_counts = {}
         self._last_step = None
+        # Validation: one GPU accumulator per MoE layer for the eval pass.
         self.global_layer_counts = []
         self._collect_global = False
         self._eval_tokens = 0
@@ -794,8 +970,6 @@ class MoEMetricsCallback(TrainerCallback):
         self._trainer_eval_loss = None
         self._callback_eval_loss = None
         self._epoch_start_step = 0
-        self._warned_no_mask = False
-        self._warned_mask_mismatch = False
         self._warned_no_experts = False
         self._warned_saturated = False
         self._warned_bias_driver = False
@@ -806,10 +980,10 @@ class MoEMetricsCallback(TrainerCallback):
         self._pending_epoch_report = None
         self._pending_epoch_end_step = 0
 
+    # -- trainer hooks -----------------------------------------------------
     def on_log(self, args, state, control, logs=None, **kwargs):
         if not logs:
             return
-
         value = None
         for key in ("loss", "train_loss"):
             value = _finite_float(logs.get(key))
@@ -819,14 +993,12 @@ class MoEMetricsCallback(TrainerCallback):
             return
 
         self.last_train_loss = value
-
         step = int(getattr(state, "global_step", 0) or 0)
         if step > self._last_logged_step:
             window = step - self._last_logged_step
             self._loss_sum += value * window
             self._loss_steps += window
             self._last_logged_step = step
-
         self._flush_pending_report(args, state)
 
     def on_evaluate(self, args, state, control, metrics=None, **kwargs):
@@ -836,27 +1008,22 @@ class MoEMetricsCallback(TrainerCallback):
                 value = _finite_float(metrics.get(key))
                 if value is not None:
                     break
-
         if value is not None:
             epoch = float(getattr(state, "epoch", 0.0) or 0.0)
             step = int(getattr(state, "global_step", 0) or 0)
             self._trainer_eval_loss = (step, epoch, value)
             self._correct_last_entry(epoch, value)
-
         self._flush_pending_report(args, state)
 
     def _correct_last_entry(self, epoch, value):
         if not self.metrics_history:
             return
-
         last = self.metrics_history[-1]
         if not self._same_epoch(last.get("epoch"), epoch, tolerance=0.05):
             return
-
         old = _finite_float(last.get("eval_loss"))
         if old is not None and abs(old - value) <= 1e-9:
             return
-
         last["eval_loss"] = value
         last["eval_loss_source"] = "trainer"
 
@@ -889,7 +1056,6 @@ class MoEMetricsCallback(TrainerCallback):
 
     def on_epoch_begin(self, args, state, control, **kwargs):
         self._flush_pending_report(args, state, force=True)
-
         self.epoch_batch_max_vios = []
         self.step_layer_counts = {}
         self._last_step = None
@@ -905,55 +1071,44 @@ class MoEMetricsCallback(TrainerCallback):
     def on_step_end(self, args, state, control, model=None, **kwargs):
         step = int(getattr(state, "global_step", 0) or 0)
         if self._last_step is not None and step == self._last_step:
+            # Still accumulating micro-batches for the same optimizer step.
             return
         self._last_step = step
 
         counts_by_layer = self.step_layer_counts
         self.step_layer_counts = {}
-
-        counts_by_layer = self._reduce_counts(counts_by_layer)
         if not counts_by_layer:
             return
 
-        device = None
-        if model is not None:
-            device = next(model.parameters()).device
+        reduced = self._reduce_layer_tensors(counts_by_layer)
+        if reduced:
+            # Compute all layer MaxVios on-device and synchronise once per
+            # optimizer step instead of once per layer.
+            layer_vios = torch.stack(
+                [max_vio_tensor(reduced[layer_idx]) for layer_idx in sorted(reduced)]
+            )
+            self.epoch_batch_max_vios.append(float(layer_vios.mean().item()))
 
-        step_vios = []
-        for layer_idx in sorted(counts_by_layer):
-            counts = counts_by_layer[layer_idx]
-            step_vios.append(_max_vio(counts))
-
-            if (
-                self.drive_bias_updates
-                and self.is_dynmoe
-                and device is not None
-                and layer_idx < len(self.gates)
-                and hasattr(self.gates[layer_idx], "update_biases")
-            ):
-                self.gates[layer_idx].update_biases(
-                    torch.as_tensor(np.ascontiguousarray(counts), device=device)
-                )
-
-        if step_vios:
-            self.epoch_batch_max_vios.append(float(np.mean(step_vios)))
+        if self.drive_bias_updates and self.is_dynmoe:
+            for gate in self.gates:
+                if hasattr(gate, "update_loss_free_bias"):
+                    gate.update_loss_free_bias()
 
     def on_epoch_end(self, args, state, control, model=None, **kwargs):
         if model is None or self._epoch_metrics_printed:
             return
 
-        unwrapped = model.module if hasattr(model, "module") else model
-        moe_layers = self._get_moe_layers(unwrapped)
+        unwrapped = _unwrap(model)
+        moe_layers = get_moe_layers(unwrapped)
         if not moe_layers:
             if _is_main_process(args, state):
                 print("[MoEMetricsCallback] No MoE layers found; skipping metrics.")
             return
 
         config = unwrapped.config
-        num_moe_layers = len(moe_layers)
-
+        device = next(unwrapped.parameters()).device
         self.global_layer_counts = [
-            np.zeros(self._n_experts_of(layer), dtype=np.float64)
+            torch.zeros(layer_n_experts(layer), dtype=torch.float64, device=device)
             for layer in moe_layers
         ]
         self._eval_tokens = 0
@@ -963,20 +1118,22 @@ class MoEMetricsCallback(TrainerCallback):
         unwrapped.eval()
         self._collect_global = True
         try:
-            gflops = self._run_eval_pass(
-                unwrapped,
-                args,
-                need_loss=not self._trainer_loss_is_current(state),
-            )
+            # The callback performs its own validation pass to collect routing
+            # counts; it computes chunked loss in that same pass (no second
+            # model(labels=...) call inside the callback).
+            self._run_eval_pass(unwrapped, args, need_loss=True)
         finally:
             self._collect_global = False
             self._current_attention_mask = None
             if was_training:
                 unwrapped.train()
 
-        self._reduce_global_counts()
+        self._reduce_global_counts(unwrapped)
 
         eval_loss, eval_loss_source = self._resolve_eval_loss(state)
+        eval_loss = self._broadcast_eval_loss(eval_loss, device)
+        if eval_loss is not None and np.isfinite(eval_loss):
+            eval_loss_source = eval_loss_source if eval_loss_source != "unavailable" else "callback"
         has_loss = eval_loss is not None and np.isfinite(eval_loss)
 
         end_step = int(getattr(state, "global_step", 0) or 0)
@@ -992,7 +1149,8 @@ class MoEMetricsCallback(TrainerCallback):
                     "measurement of balance; check the gate output signature."
                 )
 
-        max_vio_global = _mean_max_vio(self.global_layer_counts)
+        per_layer_max_vios = per_layer_max_vio(self.global_layer_counts)
+        max_vio_global = mean_max_vio(self.global_layer_counts)
         max_vio_batch = (
             float(np.mean(self.epoch_batch_max_vios))
             if self.epoch_batch_max_vios
@@ -1005,63 +1163,63 @@ class MoEMetricsCallback(TrainerCallback):
                 "were collected this epoch; MaxVIO_batch is reported as 0."
             )
 
-        total_activations = sum(
-            float(counts.sum()) for counts in self.global_layer_counts
+        eval_tokens = max(int(self._eval_tokens), 0)
+        per_layer_E = [int(len(c)) for c in self.global_layer_counts]
+        num_moe_layers = len(self.global_layer_counts)
+        avg_k_per_layer = [
+            (float(c.sum()) / float(eval_tokens)) if eval_tokens > 0 else 0.0
+            for c in self.global_layer_counts
+        ]
+        measured_k = float(np.mean(avg_k_per_layer)) if avg_k_per_layer else 0.0
+
+        # Token-weighted aggregate (same value as the mean when every layer
+        # sees every token; kept separately for the original print format).
+        total_activations = sum(float(c.sum()) for c in self.global_layer_counts)
+        denominator = eval_tokens * max(num_moe_layers, 1)
+        measured_k_token_weighted = total_activations / denominator if denominator > 0 else 0.0
+
+        self._k_reference = measured_k
+        self._k_source = "measured"
+
+        # Normalization uses the actual per-layer E_l and k_l.  No silent
+        # clipping: variable-k DYNMoE can legitimately exceed the fixed-k bound.
+        ceilings = []
+        global_norm_terms = []
+        for layer_idx, (counts, e_l, k_l) in enumerate(
+            zip(self.global_layer_counts, per_layer_E, avg_k_per_layer)
+        ):
+            if e_l > 1 and 0.0 < k_l < float(e_l):
+                ceiling = (float(e_l) - k_l) / k_l
+                ceilings.append(ceiling)
+                global_norm_terms.append(per_layer_max_vios[layer_idx] / ceiling)
+        max_vio_ceiling = float(np.mean(ceilings)) if ceilings else None
+        max_vio_global_norm = (
+            float(np.mean(global_norm_terms)) if global_norm_terms else None
         )
-        denominator = self._eval_tokens * max(num_moe_layers, 1)
-        measured_k = total_activations / denominator if denominator > 0 else 0.0
-
-        n_experts_reference = max(self.n_experts_per_layer or [0])
-        k_used, k_source = self._choose_k(measured_k, n_experts_reference, args, state)
-        self._k_reference = k_used
-        self._k_source = k_source
-
-        max_vio_ceiling = (
-            _max_vio_ceiling(n_experts_reference, k_used) if k_used else None
+        max_vio_batch_norm = (
+            float(max_vio_batch / max_vio_ceiling)
+            if max_vio_ceiling is not None and max_vio_ceiling > 0.0
+            else None
         )
 
-        if max_vio_ceiling is not None and max_vio_ceiling < 1.0:
-            if not self._warned_ceiling_below_one and _is_main_process(args, state):
-                print(
-                    "[MoEMetricsCallback] k="
-                    f"{k_used:.2f} of {n_experts_reference} experts gives a "
-                    f"ceiling of {max_vio_ceiling:.3f} < 1, so the normalized "
-                    "MaxVIO would clip to 1.000000 for almost any routing. "
-                    "Reporting 'n/a' instead (the raw MaxVIO is unaffected). "
-                    f"k came from the {k_source}; pass k_reference=<dispatched "
-                    "experts per token> to pin a usable scale."
-                )
-                self._warned_ceiling_below_one = True
-            max_vio_ceiling = None
-
-        max_vio_global_norm, overflow_global = _normalize_max_vio(
-            max_vio_global, max_vio_ceiling
+        # Exact active parameters from actual per-expert shapes.
+        active_summary = active_parameter_summary(
+            unwrapped,
+            avg_k_per_layer=avg_k_per_layer,
+            counts_per_layer=self.global_layer_counts,
         )
-        max_vio_batch_norm, overflow_batch = _normalize_max_vio(
-            max_vio_batch if self.epoch_batch_max_vios else None,
-            max_vio_ceiling,
-        )
+        active_params = int(active_summary["active_params"])
+        total_params = int(active_summary["total_params"])
+        seq_len = self.max_seq_len or 1
+        gflops = analytical_forward_flops(
+            active_params, eval_tokens, config, seq_len
+        ) / 1e9
 
-        if (overflow_global or overflow_batch) and not self._warned_norm_overflow:
-            if _is_main_process(args, state):
-                print(
-                    "[MoEMetricsCallback] Normalized MaxVIO exceeded 1.0 and was "
-                    "clipped: the router dispatched fewer experts per token than "
-                    f"k={k_used:.2f}, so the realized ceiling is higher "
-                    "than (n_experts - k) / k."
-                )
-            self._warned_norm_overflow = True
-
+        # Same value for fixed Top-K and variable-k DYNMoE: total routed
+        # assignments divided by (valid tokens * MoE layers).
+        avg_activated = measured_k_token_weighted
         if self.is_dynmoe:
-            avg_activated = measured_k
-            expert_params = (
-                2 * config.moe_intermediate_size * config.hidden_size
-                + config.moe_intermediate_size
-                + config.hidden_size
-            )
-            active_params = num_moe_layers * avg_activated * expert_params
-
-            n_experts = max(self.n_experts_per_layer or [0])
+            n_experts = max(per_layer_E or [0])
             if (
                 not self._warned_saturated
                 and n_experts > 0
@@ -1071,18 +1229,9 @@ class MoEMetricsCallback(TrainerCallback):
                     print(
                         "[MoEMetricsCallback] WARNING: the dynamic gate looks "
                         f"saturated (avg routed {avg_activated:.2f} of {n_experts} "
-                        "experts per token). The gate is probably returning raw "
-                        "scores instead of the dispatched expert set, which forces "
-                        "MaxVIO towards 0."
+                        "experts per token). Check the gate active-mask output."
                     )
                 self._warned_saturated = True
-        else:
-            total_activated = getattr(config, "num_experts_per_tok", 2)
-
-            expert_params = (
-                3 * config.moe_intermediate_size * config.hidden_size
-            )
-            active_params = num_moe_layers * total_activated * expert_params
 
         metrics = {
             "epoch": state.epoch,
@@ -1094,11 +1243,17 @@ class MoEMetricsCallback(TrainerCallback):
             "max_vio_batch": max_vio_batch,
             "max_vio_global_norm": max_vio_global_norm,
             "max_vio_batch_norm": max_vio_batch_norm,
-            "max_vio_k": self._k_reference,
-            "max_vio_k_source": k_source,
+            "max_vio_k": measured_k,
+            "max_vio_k_source": "measured",
             "max_vio_ceiling": max_vio_ceiling,
-            "avg_activated": measured_k,
+            "avg_activated": avg_activated,
+            "avg_k_l": measured_k,
+            "avg_k_per_layer": avg_k_per_layer,
+            "per_layer_max_vio": per_layer_max_vios,
+            "experts_per_layer": per_layer_E,
             "active_params": active_params,
+            "total_params": total_params,
+            "eval_tokens": int(eval_tokens),
         }
 
         self.metrics_history.append(metrics)
@@ -1107,12 +1262,18 @@ class MoEMetricsCallback(TrainerCallback):
         self.max_vio_norm_values.append(max_vio_global_norm)
         self.batch_max_vio_norm_values.append(max_vio_batch_norm)
         self.gflops_values.append(gflops)
+        self.avg_k_l_values.append(measured_k)
+        self.active_params_values.append(active_params)
+        self.experts_per_layer_values.append(per_layer_E)
         self._epoch_metrics_printed = True
 
         self._pending_epoch_report = metrics
         self._pending_epoch_end_step = end_step
         self._flush_pending_report(args, state)
 
+        # Broadcast metrics from rank 0 so every rank makes the same early-stop
+        # decision even when validation was sharded.
+        self._broadcast_metrics(metrics, device)
         if has_loss:
             if eval_loss < self.best_eval_loss - self.early_stop_threshold:
                 self.best_eval_loss = eval_loss
@@ -1124,6 +1285,74 @@ class MoEMetricsCallback(TrainerCallback):
                     print("Early stopping triggered.")
                 control.should_training_stop = True
 
+    # -- distributed helpers ----------------------------------------------
+    def _reduce_layer_tensors(self, counts_by_layer):
+        if not counts_by_layer:
+            return {}
+        first = next(iter(counts_by_layer.values()))
+        device = first.device
+        layer_indices = sorted(counts_by_layer)
+        max_e = max(int(counts_by_layer[i].numel()) for i in layer_indices)
+        stacked = torch.zeros((len(layer_indices), max_e), dtype=torch.float64, device=device)
+        for pos, layer_idx in enumerate(layer_indices):
+            c = counts_by_layer[layer_idx].to(device=device, dtype=torch.float64)
+            stacked[pos, : c.numel()] = c
+        stacked = all_reduce_sum_tensor(stacked)
+        return {
+            layer_idx: stacked[pos, : int(counts_by_layer[layer_idx].numel())]
+            for pos, layer_idx in enumerate(layer_indices)
+        }
+
+    def _reduce_global_counts(self, model=None):
+        if not self.global_layer_counts:
+            return
+        device = self.global_layer_counts[0].device
+        max_e = max(int(c.numel()) for c in self.global_layer_counts)
+        stacked = torch.zeros((len(self.global_layer_counts), max_e), dtype=torch.float64, device=device)
+        for idx, counts in enumerate(self.global_layer_counts):
+            c = counts.to(device=device, dtype=torch.float64)
+            stacked[idx, : c.numel()] = c
+        stacked = all_reduce_sum_tensor(stacked)
+        # Token counts were already all-reduced once in _run_eval_pass.
+        self.global_layer_counts = [
+            stacked[idx, : int(counts.numel())].detach().cpu().numpy().astype(np.float64, copy=True)
+            for idx, counts in enumerate(self.global_layer_counts)
+        ]
+
+    def _broadcast_eval_loss(self, eval_loss, device):
+        if not distributed_info()[0]:
+            return eval_loss
+        tensor = torch.tensor(
+            [float(eval_loss) if eval_loss is not None and np.isfinite(eval_loss) else float("nan")],
+            dtype=torch.float64,
+            device=device,
+        )
+        tensor = broadcast_tensor(tensor, src=0)
+        value = float(tensor.item())
+        return value if np.isfinite(value) else eval_loss
+
+    def _broadcast_metrics(self, metrics, device):
+        if not distributed_info()[0]:
+            return
+        keys = ("max_vio_global", "max_vio_batch", "avg_k_l", "active_params")
+        values = []
+        for key in keys:
+            value = metrics.get(key)
+            values.append(float(value) if value is not None and np.isfinite(float(value)) else float("nan"))
+        tensor = torch.tensor(values, dtype=torch.float64, device=device)
+        tensor = broadcast_tensor(tensor, src=0)
+        vals = tensor.detach().cpu().tolist()
+        for key, value in zip(keys, vals):
+            if np.isfinite(value):
+                metrics[key] = int(round(value)) if key == "active_params" else float(value)
+        if np.isfinite(vals[0]):
+            metrics["max_vio_global"] = float(vals[0])
+        if np.isfinite(vals[1]):
+            metrics["max_vio_batch"] = float(vals[1])
+        if np.isfinite(vals[2]):
+            metrics["avg_k_l"] = float(vals[2])
+
+    # -- loss / evaluation -------------------------------------------------
     @staticmethod
     def _same_epoch(left, right, tolerance=0.02):
         try:
@@ -1134,71 +1363,34 @@ class MoEMetricsCallback(TrainerCallback):
         return abs(left - right) <= tolerance
 
     def _resolve_eval_loss(self, state):
-        epoch = float(getattr(state, "epoch", 0.0) or 0.0)
-
         if self._trainer_loss_is_current(state):
             _, _, trainer_value = self._trainer_eval_loss
             value = _finite_float(trainer_value)
             if value is not None:
                 return value, "trainer"
-
         if self._callback_eval_loss is not None:
             value = _finite_float(self._callback_eval_loss)
             if value is not None:
                 return value, "chunked"
-
+        epoch = float(getattr(state, "epoch", 0.0) or 0.0)
         for entry in reversed(getattr(state, "log_history", []) or []):
-            if not isinstance(entry, dict):
+            if not isinstance(entry, dict) or entry.get("eval_loss") is None:
                 continue
-            if entry.get("eval_loss") is None:
-                continue
-            if entry.get("epoch") is not None and not self._same_epoch(
-                entry["epoch"], epoch
-            ):
+            if entry.get("epoch") is not None and not self._same_epoch(entry["epoch"], epoch):
                 continue
             value = _finite_float(entry["eval_loss"])
             if value is not None:
                 return value, "log_history"
-
         return None, "unavailable"
 
     def _trainer_loss_is_current(self, state):
         if not self._trainer_eval_loss:
             return False
-
         step, epoch, _ = self._trainer_eval_loss
         current_step = int(getattr(state, "global_step", 0) or 0)
         if step and current_step and int(step) == int(current_step):
             return True
         return self._same_epoch(epoch, getattr(state, "epoch", 0.0), tolerance=0.05)
-
-    def _choose_k(self, measured_k, n_experts, args, state):
-        n_experts = int(n_experts or 0)
-
-        if self._k_pinned is not None:
-            if n_experts <= 1 or self._k_pinned < n_experts:
-                return float(self._k_pinned), "k_reference"
-            if _is_main_process(args, state):
-                print(
-                    "[MoEMetricsCallback] k_reference="
-                    f"{self._k_pinned:.2f} is not smaller than n_experts="
-                    f"{n_experts}; ignoring it and using the measured dispatch."
-                )
-
-        nominal = _positive_float(self._k_nominal)
-
-        if self.is_dynmoe:
-            if measured_k > 0:
-                return float(measured_k), "measured"
-            if nominal is not None and n_experts > 1 and nominal < n_experts:
-                return float(nominal), "config"
-            return None, "unavailable"
-
-        if nominal is not None and n_experts > 1 and nominal < n_experts:
-            return float(nominal), "config"
-        if measured_k > 0:
-            return float(measured_k), "measured"
-        return None, "unavailable"
 
     def _epoch_train_loss(self):
         if self._loss_steps <= 0:
@@ -1209,28 +1401,114 @@ class MoEMetricsCallback(TrainerCallback):
         end_step = int(getattr(state, "global_step", 0) or 0)
         return self._loss_steps > 0 and self._last_logged_step >= end_step
 
+    def _run_eval_pass(self, model, args, need_loss=True):
+        device = next(model.parameters()).device
+        batch_size = int(getattr(args, "per_device_eval_batch_size", 8) or 8)
+        batch_size = max(1, batch_size)
+
+        dataset = self.eval_dataset
+        initialized, rank, world, _ = distributed_info()
+        if initialized and world > 1 and hasattr(dataset, "select"):
+            # Shard validation so each rank only evaluates its own slice.
+            indices = list(range(rank, len(dataset), world))
+            dataset = dataset.select(indices)
+
+        dataloader = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            collate_fn=self.data_collator,
+            shuffle=False,
+        )
+
+        backbone = getattr(model, "model", None) or model
+        total_loss = torch.zeros((), dtype=torch.float64, device=device)
+        total_loss_tokens = torch.zeros((), dtype=torch.float64, device=device)
+        eval_tokens_t = torch.zeros((), dtype=torch.float64, device=device)
+
+        with torch.no_grad():
+            for batch in dataloader:
+                batch = {
+                    key: value.to(device)
+                    for key, value in batch.items()
+                    if isinstance(value, torch.Tensor)
+                }
+                labels = batch.get("labels")
+                inputs = {key: value for key, value in batch.items() if key != "labels"}
+                self._current_attention_mask = inputs.get("attention_mask")
+
+                outputs = backbone(**inputs, use_cache=False, return_dict=True)
+                hidden = getattr(outputs, "last_hidden_state", None)
+                if hidden is None and isinstance(outputs, torch.Tensor):
+                    hidden = outputs
+
+                if self._collect_global:
+                    mask = self._current_attention_mask
+                    if mask is not None:
+                        eval_tokens_t = eval_tokens_t + mask.to(dtype=torch.bool).to(torch.float64).sum()
+                    elif "input_ids" in inputs:
+                        eval_tokens_t = eval_tokens_t + float(inputs["input_ids"].numel())
+
+                if need_loss and labels is not None and hidden is not None:
+                    loss_part, tokens_part = self._chunked_lm_loss(model, hidden, labels)
+                    total_loss = total_loss + loss_part
+                    total_loss_tokens = total_loss_tokens + tokens_part
+
+                del outputs, hidden
+
+        if self._collect_global:
+            eval_tokens_t = all_reduce_sum_tensor(eval_tokens_t)
+            self._eval_tokens = int(round(float(eval_tokens_t.item())))
+        if need_loss:
+            total_loss = all_reduce_sum_tensor(total_loss)
+            total_loss_tokens = all_reduce_sum_tensor(total_loss_tokens)
+            denom = float(total_loss_tokens.item())
+            if denom > 0.0:
+                self._callback_eval_loss = float(total_loss.item()) / denom
+
+    def _chunked_lm_loss(self, model, hidden, labels):
+        """Chunked shifted cross-entropy without materialising B*S*V logits."""
+        lm_head = getattr(model, "lm_head", None)
+        device = hidden.device
+        zero = torch.zeros((), dtype=torch.float64, device=device)
+        if lm_head is None:
+            return zero, zero
+
+        loss_fct = torch.nn.CrossEntropyLoss(reduction="sum", ignore_index=-100)
+        total_loss = zero
+        total_tokens = zero
+
+        batch_size, seq_len = labels.shape[0], labels.shape[1]
+        chunk = max(1, int(self._LOSS_CHUNK))
+        for row in range(batch_size):
+            row_hidden = hidden[row]
+            row_labels = labels[row].reshape(seq_len)
+            for start in range(0, max(seq_len - 1, 0), chunk):
+                end = min(start + chunk, seq_len - 1)
+                if end <= start:
+                    break
+                logits = lm_head(row_hidden[start:end]).float()
+                targets = row_labels[start + 1 : end + 1]
+                total_loss = total_loss + loss_fct(logits, targets).to(torch.float64)
+                total_tokens = total_tokens + (targets != -100).sum().to(torch.float64)
+        return total_loss, total_tokens
+
+    # -- reporting ---------------------------------------------------------
     def _flush_pending_report(self, args, state, force=False):
         entry = self._pending_epoch_report
         if entry is None:
             return
-
         end_step = int(self._pending_epoch_end_step or 0)
         current_step = int(getattr(state, "global_step", 0) or 0)
-
         if not force and current_step < end_step:
             return
-
         if entry.get("train_loss") is None:
-            sure = self._loss_steps > 0 and (
-                force or self._last_logged_step >= end_step
-            )
+            sure = self._loss_steps > 0 and (force or self._last_logged_step >= end_step)
             if sure:
                 entry["train_loss"] = self._epoch_train_loss()
             if entry["train_loss"] is None:
                 if not force:
                     return
                 entry["train_loss"] = _finite_float(self.last_train_loss)
-
         self._pending_epoch_report = None
         self._pending_epoch_end_step = 0
         self._print_epoch_report(args, state, entry)
@@ -1252,9 +1530,7 @@ class MoEMetricsCallback(TrainerCallback):
 
         k_text = f"{k_value:.2f}" if k_value else "n/a"
         ceiling_text = f"{ceiling:.3f}" if ceiling else "n/a"
-        avg_routed_str = (
-            f"(avg routed: {avg_activated:.2f})" if self.is_dynmoe else ""
-        )
+        avg_routed_str = f"(avg routed: {avg_activated:.2f})" if self.is_dynmoe else ""
 
         print(f"\nEpoch {float(metrics.get('epoch', 0.0)):.2f} Metrics:")
         print(
@@ -1265,9 +1541,7 @@ class MoEMetricsCallback(TrainerCallback):
         val_text = _fmt(eval_loss)
         print(f" Val_Loss      : {val_text}")
         print(f" GFLOPs        : {gflops:8.2f}")
-        print(
-            f" Active Params : {active_params:,.0f} {avg_routed_str}".rstrip()
-        )
+        print(f" Active Params : {active_params:,.0f} {avg_routed_str}".rstrip())
 
         print()
         print(f"   MaxVIO_global : {_fmt(metrics.get('max_vio_global'))}")
@@ -1277,379 +1551,56 @@ class MoEMetricsCallback(TrainerCallback):
             f" / batch {_fmt(metrics.get('max_vio_batch_norm'))}"
             f"   (k={k_text}, ceiling {ceiling_text})"
         )
-        if metrics.get("max_vio_global_norm") is None:
-            print(
-                "                   (normalized value needs 1 <= k < "
-                "n_experts/2; pass k_reference=<experts per token> to pin k)"
-            )
-
-    def _reduce_counts(self, counts_by_layer):
-        world = _distributed_world_size()
-        layer_count = len(self.n_experts_per_layer)
-        if world <= 1 or layer_count == 0:
-            return counts_by_layer
-
-        n_max = max(int(n) for n in self.n_experts_per_layer)
-        if n_max <= 0:
-            return counts_by_layer
-
-        tensor = torch.zeros((layer_count, n_max), dtype=torch.float64)
-        for layer_idx, counts in counts_by_layer.items():
-            if layer_idx >= layer_count:
-                continue
-            counts = np.asarray(counts, dtype=np.float64).ravel()
-            width = min(counts.size, n_max)
-            if width > 0:
-                tensor[layer_idx, :width] = torch.from_numpy(
-                    counts[:width].astype(np.float64, copy=True)
-                )
-
-        tensor = _all_reduce_sum(tensor)
-
-        reduced = {}
-        for layer_idx, counts in counts_by_layer.items():
-            if layer_idx >= layer_count:
-                continue
-            width = min(int(np.asarray(counts).size), n_max)
-            if width <= 0:
-                continue
-            reduced[layer_idx] = tensor[layer_idx, :width].cpu().numpy().copy()
-        return reduced
-
-    def _reduce_global_counts(self):
-        world = _distributed_world_size()
-        layer_count = len(self.global_layer_counts)
-        if world <= 1 or layer_count == 0:
-            return
-
-        n_max = max(
-            (int(np.asarray(c).size) for c in self.global_layer_counts),
-            default=0,
-        )
-        if n_max <= 0:
-            return
-
-        tensor = torch.zeros((layer_count, n_max), dtype=torch.float64)
-        for layer_idx, counts in enumerate(self.global_layer_counts):
-            counts = np.asarray(counts, dtype=np.float64).ravel()
-            width = min(counts.size, n_max)
-            if width > 0:
-                tensor[layer_idx, :width] = torch.from_numpy(
-                    counts[:width].copy()
-                )
-
-        tensor = _all_reduce_sum(tensor)
-        for layer_idx, counts in enumerate(self.global_layer_counts):
-            width = min(int(np.asarray(counts).size), n_max)
-            if width <= 0:
-                continue
-            self.global_layer_counts[layer_idx] = (
-                tensor[layer_idx, :width].cpu().numpy().copy()
-            )
-
-        tokens = torch.tensor([float(self._eval_tokens)], dtype=torch.float64)
-        self._eval_tokens = int(round(float(_all_reduce_sum(tokens).item())))
-
-    def _run_eval_pass(self, model, args, need_loss=None):
-        device = next(model.parameters()).device
-        batch_size = int(getattr(args, "per_device_eval_batch_size", 8) or 8)
-        batch_size = max(1, batch_size)
-
-        dataloader = DataLoader(
-            self.eval_dataset,
-            batch_size=batch_size,
-            collate_fn=self.data_collator,
-            shuffle=False,
+        print(f"   E_l per layer : {format_int_list(metrics.get('experts_per_layer') or [])}")
+        print(
+            "   Avg active k_l: "
+            f"mean {float(metrics.get('avg_k_l') or 0.0):.2f}  "
+            f"per-layer {format_float_list(metrics.get('avg_k_per_layer') or [])}"
         )
 
-        backbone = getattr(model, "model", None)
-        if backbone is None:
-            backbone = model
-
-        if need_loss is None:
-            need_loss = self._trainer_eval_loss is None
-
-        per_batch_flops = None
-        num_batches = 0
-        total_loss = 0.0
-        total_loss_tokens = 0
-
-        with torch.no_grad():
-            for index, batch in enumerate(dataloader):
-                batch = {
-                    key: value.to(device)
-                    for key, value in batch.items()
-                    if isinstance(value, torch.Tensor)
-                }
-                labels = batch.get("labels")
-                inputs = {
-                    key: value
-                    for key, value in batch.items()
-                    if key != "labels"
-                }
-                self._current_attention_mask = inputs.get("attention_mask")
-
-                if index == 0:
-                    per_batch_flops, outputs = self._measure_flops(
-                        model, backbone, inputs
-                    )
-                    if outputs is None:
-                        outputs = backbone(**inputs)
-                else:
-                    outputs = backbone(**inputs)
-
-                num_batches += 1
-
-                if self._collect_global:
-                    mask = self._current_attention_mask
-                    if mask is not None:
-                        self._eval_tokens += int(
-                            mask.to(dtype=torch.bool).sum().item()
-                        )
-                    elif "input_ids" in inputs:
-                        self._eval_tokens += int(inputs["input_ids"].numel())
-
-                if need_loss and labels is not None:
-                    hidden = getattr(outputs, "last_hidden_state", None)
-                    if hidden is None and isinstance(outputs, torch.Tensor):
-                        hidden = outputs
-                    if hidden is not None:
-                        loss_sum, n_tokens = self._chunked_lm_loss(
-                            model, hidden, labels
-                        )
-                        total_loss += loss_sum
-                        total_loss_tokens += n_tokens
-
-        if need_loss:
-            if total_loss_tokens > 0:
-                self._callback_eval_loss = total_loss / total_loss_tokens
-            elif _is_main_process(args, None):
-                print(
-                    "[MoEMetricsCallback] WARNING: could not recompute the "
-                    "validation loss (no labelled tokens reached the LM head); "
-                    "Val_Loss will be 'n/a' unless the Trainer's eval_loss is "
-                    "available for this epoch."
-                )
-
-        if not per_batch_flops or num_batches == 0:
-            return 0.0
-        return per_batch_flops * num_batches / 1e9
-
-    def _chunked_lm_loss(self, model, hidden, labels):
-        lm_head = getattr(model, "lm_head", None)
-        if lm_head is None:
-            return 0.0, 0
-
-        loss_fct = torch.nn.CrossEntropyLoss(reduction="sum", ignore_index=-100)
-        total_loss = 0.0
-        total_tokens = 0
-
-        batch_size, seq_len = labels.shape[0], labels.shape[1]
-        chunk = max(1, int(self._LOSS_CHUNK))
-
-        for row in range(batch_size):
-            row_hidden = hidden[row]
-            row_labels = labels[row].reshape(seq_len)
-
-            for start in range(0, max(seq_len - 1, 0), chunk):
-                end = min(start + chunk, seq_len - 1)
-                if end <= start:
-                    break
-
-                logits = lm_head(row_hidden[start:end])
-                targets = row_labels[start + 1:end + 1]
-                total_loss += loss_fct(logits, targets).item()
-                total_tokens += int((targets != -100).sum().item())
-
-        return total_loss, total_tokens
-
-    @staticmethod
-    def _measure_flops(model, backbone, inputs):
-        try:
-            from torch.utils.flop_counter import FlopCounterMode
-        except Exception:
-            return None, None
-
-        outputs = None
-        flops = None
-        try:
-            with FlopCounterMode(display=False) as counter:
-                outputs = backbone(**inputs)
-            flops = float(counter.get_total_flops())
-        except Exception:
-            flops = None
-
-        if flops is None:
-            return None, outputs
-
-        config = getattr(model, "config", None)
-        hidden = getattr(config, "hidden_size", None)
-        vocab = getattr(config, "vocab_size", None)
-        input_ids = inputs.get("input_ids")
-        if (
-            getattr(model, "lm_head", None) is not None
-            and hidden is not None
-            and vocab is not None
-            and input_ids is not None
-        ):
-            flops += 2.0 * float(hidden) * float(vocab) * float(input_ids.numel())
-
-        return (flops or None), outputs
-
+    # -- hooks / expert bookkeeping ---------------------------------------
     def _routing_hook(self, module, inputs, output, layer_idx):
-        if self._collect_global:
-            write_global = True
-        elif module.training:
-            write_global = False
-        else:
+        if not self._collect_global and not module.training:
             return
-
-        counts = self._count_assignments(module, output, layer_idx)
-        if counts is None:
-            return
-
-        if write_global:
-            if layer_idx < len(self.global_layer_counts):
-                self.global_layer_counts[layer_idx] += counts
-        else:
-            if layer_idx in self.step_layer_counts:
-                self.step_layer_counts[layer_idx] += counts
-            else:
-                self.step_layer_counts[layer_idx] = counts
-
-    def _count_assignments(self, module, output, layer_idx):
-        n_experts = self._layer_n_experts(module, layer_idx)
+        n_experts = self.n_experts_per_layer[layer_idx] if layer_idx < len(self.n_experts_per_layer) else layer_n_experts(module)
         if n_experts <= 0:
             if not self._warned_no_experts:
                 print(
-                    "[MoEMetricsCallback] Could not determine "
-                    "n_routed_experts for a gate; its routing counts are "
-                    "skipped. MaxVIO would silently read 0 for this layer."
+                    "[MoEMetricsCallback] Could not determine n_routed_experts for "
+                    "a gate; its routing counts are skipped."
                 )
                 self._warned_no_experts = True
-            return None
+            return
 
-        tensors = (output,) if isinstance(output, torch.Tensor) else tuple(output)
-        index_tensor = None
-        weight_tensor = None
-        dense_tensor = None
-        for item in tensors:
-            if not isinstance(item, torch.Tensor) or item.dim() < 2:
-                continue
-            if item.is_floating_point():
-                if weight_tensor is None:
-                    weight_tensor = item
-                if dense_tensor is None and item.shape[-1] == n_experts:
-                    dense_tensor = item
-            elif index_tensor is None:
-                index_tensor = item
+        try:
+            counts, _valid = counts_from_gate_output(
+                output, n_experts, valid_token_mask=self._current_attention_mask
+            )
+        except TypeError:
+            return
+        counts = counts.detach().to(dtype=torch.float64)
+        if counts.numel() != n_experts:
+            return
 
-        dense = (
-            self._count_from_dense(dense_tensor, n_experts)
-            if dense_tensor is not None
-            else None
-        )
-        topk = (
-            self._count_from_topk(index_tensor, weight_tensor, n_experts)
-            if index_tensor is not None
-            else None
-        )
-
-        if self.is_dynmoe:
-            if dense is not None and not self._is_saturated(dense, n_experts):
-                return dense[0]
-            if topk is not None:
-                return topk[0]
-            return dense[0] if dense is not None else None
-
-        if topk is not None:
-            return topk[0]
-        return dense[0] if dense is not None else None
-
-    @staticmethod
-    def _is_saturated(counts_and_tokens, n_experts):
-        counts, n_tokens = counts_and_tokens
-        if n_tokens <= 0 or n_experts <= 0:
-            return False
-        return float(counts.sum()) >= float(n_experts) * float(n_tokens) * 0.999
-
-    def _count_from_dense(self, tensor, n_experts):
-        flat = tensor.reshape(-1, tensor.shape[-1])
-        flat = self._apply_token_mask(flat)
-        if flat is None or flat.shape[0] == 0:
-            return None
-
-        counts = (flat > 1e-8).to(torch.float64).sum(dim=0).cpu().numpy()
-        return counts, int(flat.shape[0])
-
-    def _count_from_topk(self, indices, weights, n_experts):
-        idx = indices.reshape(-1, indices.shape[-1])
-        w = None
-        if (
-            weights is not None
-            and weights.dim() >= 2
-            and weights.shape == indices.shape
-        ):
-            w = weights.reshape(-1, indices.shape[-1])
-
-        idx, w = self._apply_token_mask_pair(idx, w)
-        if idx is None or idx.shape[0] == 0:
-            return None
-
-        idx = idx.to(torch.long)
-        valid = (idx >= 0) & (idx < n_experts)
-        if w is not None:
-            valid = valid & (w > 0)
-        flat = idx[valid]
-        if flat.numel() == 0:
-            return None
-
-        counts = torch.bincount(flat, minlength=n_experts)
-        return counts.to(torch.float64).cpu().numpy(), int(idx.shape[0])
+        if self._collect_global:
+            if layer_idx < len(self.global_layer_counts):
+                self.global_layer_counts[layer_idx].add_(counts.to(self.global_layer_counts[layer_idx].device))
+        else:
+            if layer_idx in self.step_layer_counts:
+                self.step_layer_counts[layer_idx].add_(counts.to(self.step_layer_counts[layer_idx].device))
+            else:
+                self.step_layer_counts[layer_idx] = counts.clone()
 
     def _apply_token_mask(self, flat):
+        # Kept for backwards compatibility; the gate contract already carries
+        # valid_token_mask and hard_mask zeros for padding.
         mask = self._current_attention_mask
         if mask is None:
-            self._warn_mask(no_mask=True)
             return flat
-
         mask = mask.reshape(-1)
         if mask.numel() != flat.shape[0]:
-            self._warn_mask(no_mask=False, got=mask.numel(), want=flat.shape[0])
             return flat
-
         return flat[mask.to(device=flat.device, dtype=torch.bool)]
-
-    def _apply_token_mask_pair(self, flat, other):
-        mask = self._current_attention_mask
-        if mask is None:
-            self._warn_mask(no_mask=True)
-            return flat, other
-
-        mask = mask.reshape(-1)
-        if mask.numel() != flat.shape[0]:
-            self._warn_mask(no_mask=False, got=mask.numel(), want=flat.shape[0])
-            return flat, other
-
-        keep = mask.to(device=flat.device, dtype=torch.bool)
-        if other is not None:
-            return flat[keep], other[keep]
-        return flat[keep], None
-
-    def _warn_mask(self, no_mask, got=0, want=0):
-        if no_mask and not self._warned_no_mask:
-            print(
-                "[MoEMetricsCallback] attention_mask was not captured; "
-                "padding tokens are included in the expert loads."
-            )
-            self._warned_no_mask = True
-        elif not no_mask and not self._warned_mask_mismatch:
-            print(
-                "[MoEMetricsCallback] attention_mask size "
-                f"({got}) != routed tokens ({want}); "
-                "padding tokens are included in the expert loads."
-            )
-            self._warned_mask_mismatch = True
 
     def _capture_model_inputs(self, module, args, kwargs):
         attention_mask = kwargs.get("attention_mask")
@@ -1657,51 +1608,20 @@ class MoEMetricsCallback(TrainerCallback):
             attention_mask = args[1]
         self._current_attention_mask = attention_mask
 
-    def _get_layer_list(self, model):
-        if hasattr(model, "model") and hasattr(model.model, "layers"):
-            return model.model.layers
-        if (
-            hasattr(model, "transformer")
-            and hasattr(model.transformer, "decoder")
-            and hasattr(model.transformer.decoder, "layers")
-        ):
-            return model.transformer.decoder.layers
-        if hasattr(model, "transformer") and hasattr(model.transformer, "h"):
-            return model.transformer.h
-        for name, module in model.named_modules():
-            if name.endswith(".layers") or name == "layers":
-                if isinstance(module, torch.nn.ModuleList):
-                    return module
-        raise AttributeError("Could not locate the layer container in the model.")
-
     def _get_moe_layers(self, model):
-        all_layers = self._get_layer_list(model)
-        return [
-            layer
-            for layer in all_layers
-            if hasattr(layer, "mlp") and hasattr(layer.mlp, "gate")
-        ]
+        return get_moe_layers(model)
 
     @staticmethod
     def _n_experts_of(layer):
-        gate = layer.mlp.gate
-        for owner in (gate, getattr(layer, "mlp", None)):
-            if owner is None:
-                continue
-            value = getattr(owner, "n_routed_experts", None)
-            if value:
-                return int(value)
-            experts = getattr(owner, "experts", None)
-            if experts is not None and hasattr(experts, "__len__") and len(experts):
-                return int(len(experts))
-        return 0
+        return layer_n_experts(layer)
 
-    def _layer_n_experts(self, module, layer_idx):
-        if layer_idx < len(self.n_experts_per_layer):
-            value = self.n_experts_per_layer[layer_idx]
-            if value > 0:
+    def _resolve_k_reference(self, model, moe_layers):
+        config = getattr(model, "config", None)
+        for name in ("num_experts_per_tok", "max_active_k"):
+            value = _positive_float(getattr(config, name, None))
+            if value is not None:
                 return value
-        return int(getattr(module, "n_routed_experts", 0) or 0)
+        return None
 
     def _remove_hooks(self):
         for hook in self.hooks:
@@ -1714,49 +1634,11 @@ class MoEMetricsCallback(TrainerCallback):
             self._model_input_hook = None
         self._current_attention_mask = None
 
-    _K_NAMES = (
-        "num_experts_per_tok",
-        "num_experts_per_token",
-        "num_activated_experts",
-        "top_k",
-        "topk",
-    )
-
-    @classmethod
-    def _k_from_owner(cls, owner):
-        if owner is None:
-            return None
-        for name in cls._K_NAMES:
-            value = _positive_float(getattr(owner, name, None))
-            if value is not None:
-                return value
-        return None
-
-    def _resolve_k_reference(self, model, moe_layers):
-        config = getattr(model, "config", None)
-        owners = [config]
-        if config is not None:
-            for nested in ("moe", "moe_config", "moe_args", "router"):
-                owners.append(getattr(config, nested, None))
-
-        for layer in moe_layers:
-            mlp = getattr(layer, "mlp", None)
-            owners.append(getattr(mlp, "gate", None))
-            owners.append(mlp)
-
-        for owner in owners:
-            value = self._k_from_owner(owner)
-            if value is not None:
-                return value
-        return None
-
     def _attach_hooks_with_model(self, model):
         self._remove_hooks()
         if model is None:
             return
-
-        unwrapped = model.module if hasattr(model, "module") else model
-
+        unwrapped = _unwrap(model)
         moe_layers = self._get_moe_layers(unwrapped)
         if not moe_layers:
             print("[MoEMetricsCallback] No MoE layers found. No hooks attached.")
@@ -1769,32 +1651,21 @@ class MoEMetricsCallback(TrainerCallback):
         elif self._k_nominal is not None:
             self._k_reference = self._k_nominal
             self._k_source = "config"
-        if self._k_nominal is None and self._k_pinned is None and not self._warned_no_k:
-            print(
-                "[MoEMetricsCallback] k (experts per token) is missing from the "
-                "argument, config and gate attributes; the normalized MaxVIO "
-                "will use the measured average dispatch. Pass k_reference=<k> "
-                "to pin it explicitly."
-            )
-            self._warned_no_k = True
 
         self._model_input_hook = unwrapped.register_forward_pre_hook(
             self._capture_model_inputs, with_kwargs=True
         )
-
+        # ``get_moe_layers`` returns the MoE FFN modules themselves (each has
+        # ``.gate`` and ``.experts``), not the enclosing decoder layers.
         self.is_dynmoe = any(
-            hasattr(layer.mlp.gate, "thresholds")
-            or hasattr(layer.mlp.gate, "update_biases")
-            or hasattr(layer.mlp.gate, "adaptive_tune")
-            for layer in moe_layers
+            hasattr(getattr(layer, "gate", None), "thresholds") for layer in moe_layers
         )
-
         self.gates = []
         self.n_experts_per_layer = []
         for idx, layer in enumerate(moe_layers):
-            gate = layer.mlp.gate
+            gate = layer.gate
             self.gates.append(gate)
-            self.n_experts_per_layer.append(self._n_experts_of(layer))
+            self.n_experts_per_layer.append(layer_n_experts(layer))
             hook = gate.register_forward_hook(
                 lambda m, i, o, idx=idx: self._routing_hook(m, i, o, idx)
             )
@@ -1805,17 +1676,39 @@ class MoEMetricsCallback(TrainerCallback):
             and not self.drive_bias_updates
             and not self._warned_bias_driver
         ):
-            driven = any(hasattr(gate, "update_biases") for gate in self.gates)
-            if driven:
-                print(
-                    "[MoEMetricsCallback] Monitoring is read-only: router bias "
-                    "updates are left to the DYNMoE callback. Pass "
-                    "drive_bias_updates=True only if nothing else updates them."
-                )
+            print(
+                "[MoEMetricsCallback] Monitoring is read-only: router bias "
+                "updates are left to AdaptiveExpertTuningCallback."
+            )
             self._warned_bias_driver = True
 
-        kind = "DYNMoE" if self.is_dynmoe else "standard DeepSeekMoE"
+        kind = "DYNMoE" if self.is_dynmoe else "standard DeepSeekMoE (Top-K)"
         print(f"[MoEMetricsCallback] Attached {len(self.hooks)} hooks for {kind}")
+
+    def refresh_after_compaction(self, model):
+        """Drop stale hooks and slice accumulated counts to the new E_l."""
+        unwrapped = _unwrap(model)
+        old_counts = list(getattr(self, "global_layer_counts", None) or [])
+        retained = getattr(getattr(unwrapped, "config", None), "active_expert_ids", None)
+        self._remove_hooks()
+        self._attach_hooks_with_model(unwrapped)
+        new_counts = []
+        for idx, old in enumerate(old_counts):
+            arr = np.asarray(old, dtype=np.float64).ravel()
+            ids = None
+            if retained is not None and idx < len(retained):
+                try:
+                    ids = [int(i) for i in retained[idx]]
+                except (TypeError, ValueError):
+                    ids = None
+            if ids is not None and all(0 <= i < arr.size for i in ids):
+                new_counts.append(arr[ids].copy())
+                continue
+            if idx < len(self.n_experts_per_layer) and arr.size == self.n_experts_per_layer[idx]:
+                new_counts.append(arr.copy())
+        self.global_layer_counts = new_counts
+        self.step_layer_counts = {}
+        self._last_step = None
 
 
 _PANEL_SPECS = (
@@ -1875,6 +1768,7 @@ def _epoch_key(record):
 
 
 def _merge_records(resource_metrics, moe_metrics):
+    """Outer-join the two per-epoch lists on ``epoch``."""
     merged = {}
     for record in list(resource_metrics or []):
         if isinstance(record, dict):
@@ -1932,6 +1826,13 @@ def _load_from_callbacks(source):
 
 
 def load_monitoring_metrics(source):
+    """Load one run's monitoring metrics.
+
+    ``source`` may be:
+      * a run directory containing ``resource_metrics.json`` / ``moe_metrics.json``
+      * either of those JSON files directly
+      * a ``ResourceMonitorCallback`` / ``MoEMetricsCallback`` (or both, as a list)
+    """
     from pathlib import Path
 
     if isinstance(source, (str, os.PathLike)):
@@ -2016,6 +1917,13 @@ _TOKEN_AXIS_LABEL = "# Training Tokens (M)"
 
 
 def _token_tick_formatter(span):
+    """
+    x-tick formatter for a token axis already expressed in millions.
+
+    The number of decimals follows the visible span, so a 0.5 M window and a
+    500 M window both get readable labels instead of a single ``0``-``1``
+    pair or a run of identically rounded values.
+    """
     from matplotlib.ticker import FuncFormatter
 
     try:
@@ -2037,6 +1945,14 @@ def _token_tick_formatter(span):
 
 
 def _format_x_axis(ax, label, values, token_axis=True):
+    """
+    Give one panel its own x-axis label and tick layout.
+
+    ``values`` are the x coordinates already scaled for display (millions of
+    tokens when ``token_axis`` is true). Locators are created per axis, so a
+    short run still gets several fine-grained ticks instead of the single
+    ``0``-``1`` pair a shared/default locator produces.
+    """
     from matplotlib.ticker import AutoMinorLocator, FuncFormatter, MaxNLocator
 
     values = np.asarray(values, dtype=float)
@@ -2056,6 +1972,7 @@ def _format_x_axis(ax, label, values, token_axis=True):
         ax.xaxis.set_minor_locator(AutoMinorLocator(4))
         ax.tick_params(axis="x", which="minor", length=2.5, width=0.6)
     except Exception:
+        # Minor ticks are cosmetic; never fail a plot over them.
         pass
 
     ax.set_xlabel(label, fontsize=10)
@@ -2070,6 +1987,16 @@ _UNIT_INTERVAL_METRICS = frozenset(
 
 
 def _autoscale_y_axis(ax, key, values):
+    """
+    Fit one panel's vertical axis to its own data.
+
+    A fixed window (``0..100`` for GPU/CPU usage, ``0..1.05`` for normalized
+    MaxVIO) squashes a real signal -- GPU usage roaming 43-100 %, or a
+    normalized MaxVIO around 0.03 -- into a flat line. Every panel therefore
+    pads its own minimum and maximum by 8 % of the visible span, while the
+    documented domain is preserved where one exists: percentages and the
+    normalized MaxVIO stay non-negative and inside their upper bound.
+    """
     from matplotlib.ticker import AutoMinorLocator, MaxNLocator
 
     values = np.asarray(values, dtype=float)
@@ -2111,6 +2038,7 @@ def _autoscale_y_axis(ax, key, values):
         ax.yaxis.set_minor_locator(AutoMinorLocator(2))
         ax.tick_params(axis="y", which="minor", length=2.5, width=0.6)
     except Exception:
+        # Minor ticks are cosmetic; never fail a plot over them.
         pass
 
 
@@ -2131,6 +2059,29 @@ def plot_training_comparison(
     show=False,
     verbose=True,
 ):
+    """Plot the fourteen training metrics for baseline vs DYNMoE.
+
+    Parameters
+    ----------
+    baseline, dynmoe
+        Run directory (``OUTPUT_BASELINE`` / ``OUTPUT_DYNMOE_ROUTING``), a
+        metrics JSON path, or the callback objects themselves.
+    tokens_per_step
+        Tokens per optimizer step. Optional: the JSON files already store it,
+        and it is only needed for runs produced before this feature existed.
+    steps_per_epoch
+        Optional override; otherwise taken from the JSON payload.
+    ncols
+        Panels per row (default 3). The 14 metrics therefore occupy five
+        rows, the last one partly filled.
+
+    Notes
+    -----
+    Every panel is drawn on its own scale: the horizontal axis is
+    ``# Training Tokens (M)`` (labelled on all panels) and both axes are
+    autoscaled from that panel's own data, so a metric that varies inside a
+    narrow band (e.g. GPU usage) is not flattened by a fixed window.
+    """
     _ensure_usable_mpl_backend()
     import matplotlib.pyplot as plt
 
@@ -2151,6 +2102,10 @@ def plot_training_comparison(
             base["tokens_per_epoch"], dyn["tokens_per_epoch"]
         )
 
+    # Every panel's horizontal axis is reported in millions of training
+    # tokens. The unit is fixed (not chosen from the largest run) so two
+    # runs, or two figures, never end up on different scales; each panel
+    # still gets its own locator from _format_x_axis.
     if tokens_per_epoch:
         x_unit, x_scale = "M", 1e6
         xlabel = _TOKEN_AXIS_LABEL
@@ -2166,6 +2121,8 @@ def plot_training_comparison(
             nrows, ncols, figsize=figsize, squeeze=False, sharex=False
         )
     except (ImportError, ValueError, RuntimeError) as exc:
+        # The configured backend module exists but cannot be loaded (e.g. the
+        # Colab inline backend without IPython).  Rendering still works on Agg.
         print(
             f"[monitoring] matplotlib backend {plt.get_backend()!r} is "
             f"unusable ({exc}); falling back to Agg."
@@ -2205,6 +2162,7 @@ def plot_training_comparison(
                 ax.annotate(
                     f"{ys[-1]:.4g}",
                     xy=(xs[-1], ys[-1]),
+                    # nudge the two labels apart when the curves coincide
                     xytext=(4, 6 if model_index == 0 else -6),
                     textcoords="offset points",
                     color=color, fontsize=8, va="center",
@@ -2237,12 +2195,17 @@ def plot_training_comparison(
             )
             ax.set_yticks([])
         else:
+            # Scale each panel to its own data: the fixed windows used before
+            # (0..100 for usage, 0..1.05 for normalized MaxVIO) flattened the
+            # very variation the plots exist to show, e.g. GPU usage.
             _autoscale_y_axis(
                 ax,
                 key,
                 np.concatenate([values for _, values in panel_series.values()]),
             )
 
+        # Label the token axis on *every* panel, not only the bottom row, so
+        # any single panel can be read without looking at its neighbours.
         _format_x_axis(
             ax,
             xlabel,
@@ -2309,6 +2272,7 @@ _MAX_VIO_METRICS = (
 
 
 def _print_metric_table(metric_keys, by_metric, models):
+    """Print one first/final/min/max block."""
     print("=" * 108)
     print(
         f"{'metric':<28s}{'model':<30s}"
@@ -2331,6 +2295,7 @@ def _print_metric_table(metric_keys, by_metric, models):
 
 
 def print_monitoring_summary(result):
+    """Print the MaxVIO block, then losses/compute/resources."""
     summary = result.get("summary") or []
     if not summary:
         print("No monitoring metrics to summarise.")
@@ -2347,6 +2312,7 @@ def print_monitoring_summary(result):
 
     print("\nTraining monitoring comparison")
 
+    # MaxVIO first so it stays separate from losses and resources.
     if vio_keys:
         print()
         _print_metric_table(vio_keys, by_metric, models)
@@ -2364,4 +2330,5 @@ def print_monitoring_summary(result):
     )
 
 
+# Convenience alias
 plot_comparison = plot_training_comparison
